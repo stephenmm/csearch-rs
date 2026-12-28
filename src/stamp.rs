@@ -182,7 +182,9 @@ impl Stamp {
         // restored backup. Its modification time says nothing then, but where
         // there is a time of last change it cannot be set back. No allowance
         // is made for coarse clocks here: file systems that keep this time at
-        // all keep it finely.
+        // all keep it finely. On Windows there is none to be had from the
+        // standard library, and such a file goes unnoticed until a refresh,
+        // which compares the whole listing.
         modified || file.ctime.is_some_and(|t| t > self.taken_at)
     }
 }

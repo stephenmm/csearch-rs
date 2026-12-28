@@ -272,7 +272,9 @@ an error.
   Perforce), and searches the files the index picks plus every one that is new
   or was modified since. The result is what `cindex-rs` and then the same
   search would print, but nothing is rebuilt or written. It costs one listing;
-  if that fails, so does the search.
+  if that fails, so does the search. One exception, on Windows only: an indexed
+  file that was replaced by one with an older modification time (a restored
+  backup, say) counts as unchanged until the next `cindex-rs`.
 - **`csearch-rs REGEXP PATH...`** searches only at or below the given paths,
   and prints names the way `grep -r` does: `csearch-rs foo src` prints
   `src/a.c:...`.
