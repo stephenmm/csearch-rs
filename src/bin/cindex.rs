@@ -20,7 +20,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
 use csearch::hook::{self, Shell};
-use csearch::listing::{self, snapshot, ListOptions, Root, Source};
+use csearch::listing::{self, snapshot, ListOptions, Source};
 use csearch::lock::{self, Turn};
 use csearch::names::CINDEX;
 use csearch::p4;
@@ -643,11 +643,11 @@ fn refresh(args: &Args, index_path: &Path, local: Option<&Path>, attended: Atten
         );
         Vec::new()
     } else if index_path.exists() {
-        stored_roots(index_path)?
+        listing::stored_roots(&Index::open(index_path)?, index_path)?
     } else {
         Vec::new()
     };
-    let listing = if args.git {
+    let source = if args.git {
         Some(Source::Git)
     } else if args.walk {
         Some(Source::Walk)
@@ -663,7 +663,7 @@ fn refresh(args: &Args, index_path: &Path, local: Option<&Path>, attended: Atten
         add: &add,
         local,
         remove: &args.remove,
-        listing,
+        listing: source,
     })?;
     for note in &plan.notes {
         eprintln!("{CINDEX}: {note}");
@@ -765,33 +765,6 @@ fn refresh(args: &Args, index_path: &Path, local: Option<&Path>, attended: Atten
         );
     }
     Ok(())
-}
-
-/// The roots an index holds, each with the source it is listed from.
-///
-/// A source this version does not know -- written by a later one -- is an
-/// error here and only here: re-indexing would have to guess how to list that
-/// root, and guessing wrong silently changes what the index contains.
-fn stored_roots(index_path: &Path) -> Result<Vec<Root>> {
-    Index::open(index_path)?
-        .roots()
-        .into_iter()
-        .map(|r| {
-            let source = Source::from_tag(&r.source).ok_or_else(|| {
-                anyhow!(
-                    "{}: the root {} is listed by `{}`, which this version of {CINDEX} does \
-                     not know -- upgrade it, or run `{CINDEX} --reset` and index again",
-                    index_path.display(),
-                    r.path,
-                    r.source
-                )
-            })?;
-            Ok(Root {
-                path: r.path,
-                source,
-            })
-        })
-        .collect()
 }
 
 /// Ask git where `info/exclude` is (correct for worktrees), falling back to

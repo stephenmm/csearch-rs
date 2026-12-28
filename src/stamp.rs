@@ -15,7 +15,7 @@
 //! rebuild, so it needs no versioning beyond its header line.
 
 use crate::githead;
-use crate::listing::{Root, Snapshot};
+use crate::listing::{FileEntry, Root, Snapshot};
 use crate::names::{CINDEX, CSEARCH};
 use crate::paths::sidecar;
 use std::fmt::Write as _;
@@ -170,6 +170,23 @@ pub fn refresh_heads(index: &Path, stamp: &Stamp, roots: &[Root]) {
     }
 }
 
+impl Stamp {
+    /// Whether `file`, as listed now, may hold something else than when the
+    /// index was built. Any doubt is a yes.
+    pub fn is_older_than(&self, file: &FileEntry) -> bool {
+        let modified = file.mtime.map_or(true, |t| {
+            t.checked_add(COARSE_TICK)
+                .map_or(true, |limit| limit > self.taken_at)
+        });
+        // A file can be replaced by one that is older: `mv`, `cp -p`, a
+        // restored backup. Its modification time says nothing then, but where
+        // there is a time of last change it cannot be set back. No allowance
+        // is made for coarse clocks here: file systems that keep this time at
+        // all keep it finely.
+        modified || file.ctime.is_some_and(|t| t > self.taken_at)
+    }
+}
+
 /// Whether an index with this stamp still matches the files on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -315,6 +332,27 @@ mod tests {
             compare(Some(&built), &snap(42, None)),
             Verdict::Stale(_)
         ));
+    }
+
+    #[test]
+    fn a_file_is_vouched_for_only_if_untouched_since_the_listing() {
+        let built = stamp(42, 1_000); // taken half a microsecond past 1000 s
+        let file = |mtime, ctime| FileEntry {
+            path: "/r/f".into(),
+            len: 1,
+            mtime,
+            ctime,
+        };
+        let changed = |mtime, ctime| built.is_older_than(&file(mtime, ctime));
+        assert!(!changed(Some(at(900, 0)), None));
+        assert!(!changed(Some(at(998, 0)), None));
+        // Within two seconds, a coarse clock could be hiding a later write.
+        assert!(changed(Some(at(999, 0)), None));
+        assert!(changed(Some(at(2_000, 0)), None));
+        assert!(changed(None, None), "no time at all is no evidence");
+        // An old file moved into place since.
+        assert!(changed(Some(at(900, 0)), Some(at(1_000, 600))));
+        assert!(!changed(Some(at(900, 0)), Some(at(1_000, 400))));
     }
 
     #[test]

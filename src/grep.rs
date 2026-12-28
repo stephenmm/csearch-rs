@@ -6,6 +6,7 @@
 
 use crate::regexp::LineMatcher;
 use crate::scope::Label;
+use crate::trigram;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -43,6 +44,9 @@ pub struct Target<'a> {
     pub name: &'a str,
     /// What to call it in the output.
     pub label: Label<'a>,
+    /// The index does not vouch for what is in this file, so it has to pass
+    /// the indexer's own test: one that would not be indexed has no matches.
+    pub vet: bool,
 }
 
 pub struct Grep {
@@ -84,7 +88,18 @@ impl Grep {
                 return (Vec::new(), 0);
             }
         };
-        self.bytes(&target.label, &data)
+        // The cheap half of the indexer's test first: a large binary is given
+        // up at its first NUL instead of being searched.
+        if target.vet && memchr::memchr(0, &data).is_some() {
+            return (Vec::new(), 0);
+        }
+        let found = self.bytes(&target.label, &data);
+        // The other half costs more than the search does, so it is left for
+        // the files where the answer makes a difference.
+        if target.vet && found.1 > 0 && trigram::analyze(&data).is_err() {
+            return (Vec::new(), 0);
+        }
+        found
     }
 
     /// Search a file already in memory. At most one hit is counted per line,

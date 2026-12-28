@@ -814,7 +814,17 @@ fn files_that_could_not_be_read_are_tried_again() {
     assert!(finds(&root, &home, "secret", "s1.txt"));
     assert!(!finds(&root, &home, "secret", "s2.txt"));
 
+    // --fresh works with such an index: it knows what has not changed, and
+    // reads the file that the index lacks as soon as that is possible.
+    let fresh = |pattern: &str| {
+        let out = run_from(CSEARCH, &root, &home, &["--fresh", "-l", pattern]);
+        (text(&out.stdout).lines().count(), text(&out.stderr))
+    };
+    let unreadable = format!("{}: 1 file(s) could not be read\n", csearch::names::CSEARCH);
+    assert_eq!(fresh("secret"), (1, unreadable));
     chmod(&secrets[1], 0o644);
+    assert_eq!(fresh("secret"), (2, String::new()));
+
     // A hook looks again as well. After that everything has been read, and
     // the binary file is not held against the index.
     let err = build(&["--hook", "--verbose"]);

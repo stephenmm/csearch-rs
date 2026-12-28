@@ -1,16 +1,19 @@
 //! csearch-rs — regexp search over a cindex-rs index.
 //!
 //!   csearch-rs [-c] [-f FILEREGEXP] [-h] [-i] [-l] [-n] [-m N]
-//!              [-A N] [-B N] [-C N] [--brute] [--verbose] REGEXP [PATH]...
+//!              [-A N] [-B N] [-C N] [--fresh] [--brute] [--verbose]
+//!              REGEXP [PATH]...
 
 use anyhow::{Context as _, Result};
 use clap::{ArgAction, Parser};
+use csearch::fresh::{self, Fresh};
 use csearch::grep::{Context, Format, Grep, Target, GROUP_SEPARATOR};
 use csearch::names::{CINDEX, CSEARCH};
 use csearch::paths::{default_index_path, with_upgrade_notes};
 use csearch::read::Index;
 use csearch::regexp::{self, LineMatcher};
 use csearch::scope::Scope;
+use csearch::stamp;
 use rayon::prelude::*;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -58,6 +61,10 @@ struct Args {
     /// given, decides for its own side.
     #[arg(short = 'C', long, value_name = "N")]
     context: Option<usize>,
+    /// Find what is in the files now, without rebuilding the index: list
+    /// them again, and search the new and changed ones as well.
+    #[arg(long)]
+    fresh: bool,
     /// Skip the index and grep every file (for benchmarking).
     #[arg(long)]
     brute: bool,
@@ -152,6 +159,25 @@ fn main() {
     std::process::exit(code);
 }
 
+/// The files to search with --fresh, in order: those the index picked, if it
+/// still describes them, and those it does not describe, which have to be
+/// vetted. With --brute the index picked them all.
+fn fresh_candidates<'a>(
+    fresh: &'a Fresh,
+    picked: &[u32],
+    idx: &Index,
+) -> impl Iterator<Item = (&'a str, bool)> {
+    let mut is_picked = vec![false; idx.num_files() as usize];
+    for &id in picked {
+        is_picked[id as usize] = true;
+    }
+    fresh
+        .files
+        .iter()
+        .filter(move |file| file.id.map_or(true, |id| is_picked[id as usize]))
+        .map(|file| (file.name.as_str(), file.id.is_none()))
+}
+
 fn run() -> Result<i32> {
     let args = Args::parse();
     let t0 = Instant::now();
@@ -172,6 +198,10 @@ fn run() -> Result<i32> {
     if args.verbose {
         eprintln!("index: {}", index_path.display());
     }
+    // Read before the index is opened. If a build replaces both in between,
+    // this stamp is the older of the two, and older only means that more
+    // files count as changed.
+    let stamp = args.fresh.then(|| stamp::read(&index_path)).flatten();
     let idx = Index::open(&index_path).map_err(|e| {
         // No index at all is how an upgrade from 0.2 first shows itself: the
         // old one is still there, under the original csearch's file name.
@@ -184,8 +214,11 @@ fn run() -> Result<i32> {
     // One line if a git root has moved since the index was built, so a stale
     // result set is never silently trusted. HEAD only, and read from the
     // repository's files: no process is started on the way to a search.
-    if let Some(msg) = csearch::stamp::staleness(&index_path) {
-        eprintln!("{msg}");
+    // --fresh makes up for whatever happened since, so there it means nothing.
+    if !args.fresh {
+        if let Some(msg) = stamp::staleness(&index_path) {
+            eprintln!("{msg}");
+        }
     }
 
     let picked: Vec<u32> = if args.brute {
@@ -198,22 +231,42 @@ fn run() -> Result<i32> {
         }
         idx.posting_query(&q)
     };
-    let roots: Vec<String> = idx.roots().into_iter().map(|r| r.path).collect();
+    let fresh = if args.fresh {
+        let fresh = fresh::list(&idx, &index_path, stamp.as_ref())?;
+        if args.verbose {
+            eprintln!("fresh: {} new or changed files", fresh.changed());
+        }
+        Some(fresh)
+    } else {
+        None
+    };
+    let roots = match &fresh {
+        Some(fresh) => fresh.roots.clone(),
+        None => idx.roots().into_iter().map(|r| r.path).collect(),
+    };
     let scope = Scope::new(&args.paths, &roots, &index_path)?;
     let wanted = |name: &str| file_re.as_ref().map_or(true, |r| r.is_match(name));
-    let candidates: Vec<Target> = picked
-        .iter()
-        .map(|&id| idx.name(id))
-        .filter_map(|name| {
-            let label = scope.label(name).filter(|_| wanted(name))?;
-            Some(Target { name, label })
-        })
-        .collect();
+    let target = |(name, vet)| {
+        let label = scope.label(name).filter(|_| wanted(name))?;
+        Some(Target { name, label, vet })
+    };
+    let candidates: Vec<Target> = match &fresh {
+        Some(fresh) => fresh_candidates(fresh, &picked, &idx)
+            .filter_map(target)
+            .collect(),
+        None => picked
+            .iter()
+            .map(|&id| (idx.name(id), false))
+            .filter_map(target)
+            .collect(),
+    };
     if args.verbose {
         eprintln!(
             "candidates: {} of {} files ({:.2?})",
             candidates.len(),
-            idx.num_files(),
+            fresh
+                .as_ref()
+                .map_or(idx.num_files() as usize, |f| f.files.len()),
             t0.elapsed()
         );
     }
@@ -260,13 +313,16 @@ fn run() -> Result<i32> {
     }
     let missing = grep.missing.load(Ordering::Relaxed);
     let unreadable = grep.unreadable.load(Ordering::Relaxed);
-    if missing > 0 {
+    // With --fresh a file that is missing went away a moment ago, and one that
+    // could not be read may well not be in the index.
+    if missing > 0 && !args.fresh {
         eprintln!(
             "{CSEARCH}: {missing} indexed file(s) no longer exist -- run {CINDEX} to refresh the index"
         );
     }
     if unreadable > 0 {
-        eprintln!("{CSEARCH}: {unreadable} indexed file(s) could not be read");
+        let which = if args.fresh { "" } else { "indexed " };
+        eprintln!("{CSEARCH}: {unreadable} {which}file(s) could not be read");
     }
     if args.verbose {
         eprintln!("{total} matches in {files} files ({:.2?})", t0.elapsed());

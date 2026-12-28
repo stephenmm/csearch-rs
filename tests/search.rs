@@ -169,6 +169,10 @@ fn a_path_limits_the_search_and_names_the_results() {
         s.search(&["-l", "--brute", "foo", "src2"]),
         found("src2/c.c\n")
     );
+    assert_eq!(
+        s.search(&["-l", "--fresh", "foo", "src2"]),
+        found("src2/c.c\n")
+    );
     // Options may come after the paths, and a directory with nothing to find
     // in it is just that.
     fs::create_dir(s.root.join("empty")).unwrap();
@@ -181,7 +185,7 @@ fn a_path_that_cannot_be_searched_is_an_error() {
     let s = scene(&[("a.c", "foo\n")]);
     let outside = s.dir.path().join("outside");
     fs::create_dir(&outside).unwrap();
-    for extra in [&[][..], &["--brute"]] {
+    for extra in [&[][..], &["--fresh"], &["--brute"]] {
         // One good path does not make up for a bad one.
         let out = s.search_from(&s.root, &[&["foo", ".", "src/nope"], extra].concat());
         assert_eq!(out.status.code(), Some(2));
