@@ -7,9 +7,8 @@ use clap::{ArgAction, Parser};
 use csearch::names::{CINDEX, CSEARCH};
 use csearch::paths::{default_index_path, with_upgrade_notes};
 use csearch::read::Index;
-use csearch::regexp;
+use csearch::regexp::{self, LineMatcher};
 use rayon::prelude::*;
-use regex::bytes::{Regex, RegexBuilder};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -59,12 +58,12 @@ struct Args {
     /// Worker threads (default: all cores).
     #[arg(short = 'j', long)]
     threads: Option<usize>,
-    /// Regular expression to search for.
+    /// Regular expression to search for, within one line at a time.
     regexp: String,
 }
 
 struct Grep {
-    re: Regex,
+    matcher: LineMatcher,
     count: bool,
     list: bool,
     names: bool,
@@ -106,14 +105,16 @@ impl Grep {
         // a line that does not exist; grep never reports it, so neither do we.
         let no_line_at_end = data.is_empty() || data.ends_with(b"\n");
         while pos < data.len() {
-            let Some(m) = self.re.find_at(data, pos) else {
+            let Some(at) = self.matcher.find_end(data, pos) else {
                 break;
             };
-            if no_line_at_end && m.start() >= data.len() {
+            if no_line_at_end && at >= data.len() {
                 break;
             }
-            let start = memchr::memrchr(b'\n', &data[..m.start()]).map_or(0, |i| i + 1);
-            let end = memchr::memchr(b'\n', &data[m.end()..]).map_or(data.len(), |i| m.end() + i);
+            // The match has no newline in it, so any offset in it, its end
+            // included, gives the line.
+            let start = memchr::memrchr(b'\n', &data[..at]).map_or(0, |i| i + 1);
+            let end = memchr::memchr(b'\n', &data[at..]).map_or(data.len(), |i| at + i);
             matches += 1;
             if self.list {
                 break;
@@ -193,13 +194,7 @@ fn run() -> Result<i32> {
             .build_global()?;
     }
 
-    // crlf: `$` must match before "\r\n" as well as "\n", or every
-    // end-of-line anchor silently fails on Windows-edited files.
-    let re = RegexBuilder::new(&args.regexp)
-        .case_insensitive(args.ignore_case)
-        .multi_line(true)
-        .crlf(true)
-        .build()
+    let matcher = LineMatcher::new(&args.regexp, args.ignore_case)
         .with_context(|| format!("bad regexp {:?}", args.regexp))?;
     let file_re = match &args.file_regexp {
         Some(f) => Some(regex::Regex::new(f).with_context(|| format!("bad -f regexp {f:?}"))?),
@@ -251,7 +246,7 @@ fn run() -> Result<i32> {
     }
 
     let grep = Grep {
-        re,
+        matcher,
         count: args.count,
         list: args.list_files,
         names: !args.no_names,
@@ -320,13 +315,8 @@ mod tests {
         names: bool,
         line_numbers: bool,
     ) -> (String, usize) {
-        let re = RegexBuilder::new(pattern)
-            .multi_line(true)
-            .crlf(true)
-            .build()
-            .unwrap();
         let g = Grep {
-            re,
+            matcher: LineMatcher::new(pattern, false).unwrap(),
             count,
             list,
             names,
@@ -375,6 +365,37 @@ mod tests {
         assert_eq!(count("a", b"aaa\naa\nb\n"), 2);
         let (out, _) = grep("a", b"aaa\n", false, false, false, false);
         assert_eq!(out, "aaa\n");
+    }
+
+    /// The lines that match, with `-n -h`.
+    fn numbered(pattern: &str, data: &[u8]) -> String {
+        grep(pattern, data, false, false, false, true).0
+    }
+
+    #[test]
+    fn a_match_stays_within_its_line() {
+        // Each of these used to run on into the lines that follow, and was
+        // reported at the line it started on -- which may not match at all.
+        let data = b"import x\n\n\ndef main():\n";
+        assert_eq!(numbered(r"^\s*def main", data), "4:def main():\n");
+        assert_eq!(numbered(r"\s+$", b"foo\n\nbar\n"), "");
+        let calls = b"foo(a\nfoo(b\nend)\n";
+        assert_eq!(numbered("foo[^)]*", calls), "1:foo(a\n2:foo(b\n");
+        assert_eq!(numbered(r"(?s)foo.*", calls), "1:foo(a\n2:foo(b\n");
+        assert_eq!(numbered(r"(?s)a.*end", calls), "");
+        assert_eq!(numbered(r"\W+foo", b"x\nfoo\n (foo\n"), "3: (foo\n");
+        assert_eq!(numbered(r"(?-u:[^x])+b", b"a\nb\nab\n"), "3:ab\n");
+        // Trailing blanks are found where they are, before either ending.
+        let blanks = b"a \nb\nc \r\nd\r\n";
+        assert_eq!(numbered(r"[ \t]+$", blanks), "1:a \n3:c \r\n");
+        assert_eq!(numbered(r"\s+$", blanks), "1:a \n3:c \r\n");
+    }
+
+    #[test]
+    fn file_anchors_still_mean_the_file() {
+        assert_eq!(numbered(r"\Afoo", b"foo\nfoo\n"), "1:foo\n");
+        assert_eq!(numbered(r"foo\z", b"foo\nfoo"), "2:foo\n");
+        assert_eq!(numbered(r"foo\z", b"foo\nfoo\n"), "");
     }
 
     #[test]

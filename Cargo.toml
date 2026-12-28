@@ -28,6 +28,11 @@ memchr = "2.7.4"
 memmap2 = "0.9.4"
 rayon = "1.10.0"
 regex = "1.10.6"
+# The engine inside `regex`, used directly because a search does not run the
+# pattern as typed: newlines are taken out of its parsed form first (see
+# src/regexp.rs), and `regex` accepts only pattern text. The features are the
+# ones `regex` turns on already, so this adds nothing to the build.
+regex-automata = { version = "0.4.7", default-features = false, features = ["std", "syntax", "meta", "nfa-pikevm"] }
 regex-syntax = "0.8.4"
 walkdir = "2.5.0"
 
