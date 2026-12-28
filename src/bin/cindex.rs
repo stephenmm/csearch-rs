@@ -34,7 +34,7 @@ use csearch::trigram::MAX_FILE_LEN;
 use csearch::write::{build_from, is_within, plan_roots, BuildOptions, Request};
 use std::ffi::OsString;
 use std::fs;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
@@ -46,10 +46,16 @@ const NO_DETACH: &str = "CSEARCH_RS_NO_DETACH";
 /// The git events whose hooks keep the index fresh: a checkout, a merge/pull,
 /// a commit, and history rewrites (rebase, amend, filter).
 const HOOKS: &[&str] = &["post-checkout", "post-merge", "post-commit", "post-rewrite"];
-/// Marks a hook file as ours. It is the project's name rather than a binary's,
-/// so hooks installed before the binaries were renamed are still recognised
-/// -- and are refreshed, or removed, like any other.
-const HOOK_MARKER: &str = "csearch-rs";
+/// A hook of ours, up to the program's path and from there on: every version
+/// of the script there has been, the present one first. A hook installed by an
+/// earlier version is refreshed, or removed, like any other.
+const HOOK_START: &str = "#!/bin/sh\n\
+     # csearch-rs hook: keep the trigram index fresh (safe to delete)\n\
+     exec \"";
+const HOOK_ENDS: &[&str] = &[
+    "\" --local --hook\n",                    // since 0.4
+    "\" --local --if-changed --background\n", // 0.2 and 0.3
+];
 
 /// How long a hook waits for the refresh ahead of it before giving up. Long:
 /// a waiting process costs nothing, while giving up means that a change the
@@ -249,11 +255,25 @@ fn hook_script(exe: &Path) -> String {
     // --local, so that an index removed by `git clean` is built again rather
     // than left missing: git's hooks know where the root is, which a hook in
     // general does not.
-    format!(
-        "#!/bin/sh\n\
-         # {HOOK_MARKER} hook: keep the trigram index fresh (safe to delete)\n\
-         exec \"{exe}\" --local --hook\n"
-    )
+    format!("{HOOK_START}{exe}{}", HOOK_ENDS[0])
+}
+
+/// Whether a hook is one this tool wrote: exactly its script, whatever program
+/// it runs. A hook somebody has added a line to is theirs, and so is one that
+/// merely runs or mentions csearch-rs. Neither is ours to replace or delete.
+fn is_our_hook(script: &[u8]) -> bool {
+    let Ok(script) = std::str::from_utf8(script) else {
+        return false;
+    };
+    let Some(rest) = script.strip_prefix(HOOK_START) else {
+        return false;
+    };
+    HOOK_ENDS
+        .iter()
+        .filter_map(|end| rest.strip_suffix(end))
+        // The path is the one thing between the quotes; anything that closes
+        // them early has more in it than a path.
+        .any(|exe| !exe.is_empty() && !exe.contains(['"', '\n']))
 }
 
 /// Why git hooks cannot be installed in `root`, and what to do instead.
@@ -275,14 +295,16 @@ fn install_hooks(root: &Path) -> Result<()> {
     let script = hook_script(&exe);
     for name in HOOKS {
         let path = dir.join(name);
-        if let Ok(existing) = fs::read_to_string(&path) {
-            if !existing.contains(HOOK_MARKER) {
-                eprintln!(
-                    "{CINDEX}: {} already exists and is not ours -- leaving it alone",
-                    path.display()
-                );
-                continue;
-            }
+        // Looked at without following links: one that leads nowhere cannot be
+        // read, but it is somebody's hook all the same.
+        let vacant =
+            fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if !vacant && !fs::read(&path).is_ok_and(|script| is_our_hook(&script)) {
+            eprintln!(
+                "{CINDEX}: {} already exists and is not ours -- leaving it alone",
+                path.display()
+            );
+            continue;
         }
         fs::write(&path, &script).with_context(|| format!("writing {}", path.display()))?;
         #[cfg(unix)]
@@ -301,12 +323,9 @@ fn uninstall_hooks(root: &Path) -> Result<()> {
     let mut removed = 0;
     for name in HOOKS {
         let path = dir.join(name);
-        match fs::read_to_string(&path) {
-            Ok(text) if text.contains(HOOK_MARKER) => {
-                fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
-                removed += 1;
-            }
-            _ => {}
+        if fs::read(&path).is_ok_and(|script| is_our_hook(&script)) {
+            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            removed += 1;
         }
     }
     eprintln!(
@@ -799,19 +818,29 @@ fn exclude_index_from_git(root: &Path) -> Result<Option<PathBuf>> {
     // One pattern for the index and everything that sits beside it: the
     // stamp, the lock, and the temporary files of a build in progress.
     let pattern = format!("{INDEX_FILE_NAME}*");
-    let existing = fs::read_to_string(&exclude).unwrap_or_default();
-    if existing.lines().any(|l| l.trim() == pattern) {
+    // The file is the user's, in whatever encoding, so it is only ever added
+    // to. If it cannot be read there is no telling what it needs.
+    let existing = match fs::read(&exclude) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", exclude.display())),
+    };
+    if String::from_utf8_lossy(&existing)
+        .lines()
+        .any(|l| l.trim() == pattern)
+    {
         return Ok(None);
     }
     if let Some(parent) = exclude.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    let mut text = existing;
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text.push_str(&pattern);
-    text.push('\n');
-    fs::write(&exclude, text).with_context(|| format!("writing {}", exclude.display()))?;
+    let on_its_own_line = existing.is_empty() || existing.ends_with(b"\n");
+    let line = format!("{}{pattern}\n", if on_its_own_line { "" } else { "\n" });
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&exclude)
+        .and_then(|mut f| f.write_all(line.as_bytes()))
+        .with_context(|| format!("writing {}", exclude.display()))?;
     Ok(Some(exclude))
 }

@@ -1112,3 +1112,160 @@ fn mercurial_refreshes_through_its_own_hooks() {
     );
     let_refreshes_finish(&index);
 }
+
+const HOOK_NAMES: [&str; 4] = ["post-checkout", "post-merge", "post-commit", "post-rewrite"];
+
+/// A repository with one file, and the directory its hooks go in.
+fn repo_for_hooks() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("a.rs"), "fn alpha() {}\n").unwrap();
+    assert!(git(&root, &["init", "-q"]));
+    let hooks = root.join(".git").join("hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let home = home_in(dir.path());
+    (dir, root, home, hooks)
+}
+
+#[test]
+fn a_hook_is_ours_only_if_it_is_exactly_what_we_write() {
+    if !have_git() {
+        eprintln!("skipping: git not on PATH");
+        return;
+    }
+    let (_dir, root, home, hooks) = repo_for_hooks();
+    let install = || {
+        let out = run_from(CINDEX, &root, &home, &["--install-hooks"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        text(&out.stderr)
+    };
+    let uninstall = || {
+        let out = run_from(CINDEX, &root, &home, &["--uninstall-hooks"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        text(&out.stderr)
+    };
+    let err = install();
+    assert!(!err.contains("leaving it alone"), "{err}");
+    let ours = fs::read_to_string(hooks.join("post-commit")).unwrap();
+    let before_0_4 = "#!/bin/sh\n\
+                      # csearch-rs hook: keep the trigram index fresh (safe to delete)\n\
+                      exec \"/old/bin/cindex-rs\" --local --if-changed --background\n";
+
+    // Everything here used to be overwritten, and deleted on uninstall.
+    let theirs: Vec<Vec<u8>> = vec![
+        format!("{ours}echo done\n").into(),
+        ours.replace("exec ", "make tags\nexec ").into(),
+        ours.replace("exec ", "").into(),
+        format!("{ours}\n").into(),
+        ours.replace(
+            " --local --hook",
+            " --local --hook; rm -f \"x\" --local --hook",
+        )
+        .into(),
+        b"#!/bin/sh\n# do not run csearch-rs here\nexit 0\n".to_vec(),
+        b"#!/bin/sh\n# csearch-rs, r\xe9dig\xe9 par moi\ncindex-rs --hook\n".to_vec(),
+        [ours.as_bytes(), b"# \xff\n"].concat(),
+        b"".to_vec(),
+    ];
+    let hook = hooks.join("post-commit");
+    for script in theirs {
+        fs::write(&hook, &script).unwrap();
+        let shown = String::from_utf8_lossy(&script).into_owned();
+        let err = install();
+        assert_eq!(err.matches("leaving it alone").count(), 1, "{shown}\n{err}");
+        assert!(
+            err.contains("post-commit already exists and is not ours -- leaving it alone"),
+            "{err}"
+        );
+        assert_eq!(fs::read(&hook).unwrap(), script, "overwritten: {shown}");
+        assert!(
+            hooks.join("post-merge").is_file(),
+            "the others are installed"
+        );
+        let err = uninstall();
+        assert!(err.contains("removed 3 refresh hook(s)"), "{shown}\n{err}");
+        assert_eq!(fs::read(&hook).unwrap(), script, "deleted: {shown}");
+    }
+
+    // Ours whatever the program is called and wherever it is, in this
+    // version's words or an earlier one's.
+    for script in [
+        ours.clone(),
+        before_0_4.to_string(),
+        before_0_4.replace("--if-changed --background", "--hook"),
+        before_0_4.replace("/old/bin/cindex-rs", "C:/Program Files/cindex.exe"),
+    ] {
+        fs::write(&hook, &script).unwrap();
+        let err = install();
+        assert!(!err.contains("leaving it alone"), "{script}\n{err}");
+        assert_eq!(fs::read_to_string(&hook).unwrap(), ours);
+        fs::write(&hook, &script).unwrap();
+        assert!(
+            uninstall().contains("removed 4 refresh hook(s)"),
+            "{script}"
+        );
+        for name in HOOK_NAMES {
+            assert!(!hooks.join(name).exists(), "{name} is still there");
+        }
+    }
+}
+
+#[test]
+fn a_hook_that_cannot_be_read_is_left_alone() {
+    if !have_git() {
+        eprintln!("skipping: git not on PATH");
+        return;
+    }
+    let (_dir, root, home, hooks) = repo_for_hooks();
+    // Not a file at all: unreadable for every user, on every platform.
+    fs::create_dir(hooks.join("post-merge")).unwrap();
+    #[cfg(unix)]
+    {
+        // A link to a script that is not there at the moment. Written to, it
+        // would create the script.
+        let elsewhere = root.join("scripts-not-mounted");
+        std::os::unix::fs::symlink(&elsewhere, hooks.join("post-commit")).unwrap();
+    }
+    let expected = if cfg!(unix) { 2 } else { 1 };
+    let out = run_from(CINDEX, &root, &home, &["--install-hooks"]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert_eq!(
+        err.matches("is not ours -- leaving it alone").count(),
+        expected
+    );
+    assert!(!root.join("scripts-not-mounted").exists());
+    let out = run_from(CINDEX, &root, &home, &["--uninstall-hooks"]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains(&format!("removed {} refresh", 4 - expected)),
+        "{err}"
+    );
+    assert!(hooks.join("post-merge").is_dir());
+    #[cfg(unix)]
+    assert!(fs::symlink_metadata(hooks.join("post-commit")).is_ok());
+}
+
+#[test]
+fn local_keeps_an_exclude_file_that_is_not_utf_8() {
+    if !have_git() {
+        eprintln!("skipping: git not on PATH");
+        return;
+    }
+    let (_dir, root, home, _) = repo_for_hooks();
+    let exclude = root.join(".git").join("info").join("exclude");
+    let line = format!("{INDEX_FILE_NAME}*\n");
+    // "caf\xe9" as an editor set to Latin-1 writes it, without and with a
+    // newline at the end.
+    for (theirs, joint) in [(&b"*.o\ncaf\xe9/"[..], "\n"), (b"*.o\ncaf\xe9/\n", "")] {
+        fs::write(&exclude, theirs).unwrap();
+        let expected = [theirs, joint.as_bytes(), line.as_bytes()].concat();
+        for _ in 0..2 {
+            let out = run_from(CINDEX, &root, &home, &["--local"]);
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            assert_eq!(fs::read(&exclude).unwrap(), expected);
+        }
+    }
+}
