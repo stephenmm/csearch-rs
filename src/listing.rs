@@ -13,9 +13,10 @@
 
 use crate::names::CINDEX;
 use crate::p4;
-use anyhow::{bail, Result};
+use crate::read::Index;
+use anyhow::{anyhow, bail, Result};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
@@ -59,6 +60,33 @@ pub struct Root {
     pub source: Source,
 }
 
+/// The roots an index holds, each with the source it is listed from.
+///
+/// A source this version does not know -- written by a later one -- is an
+/// error here and only here: listing that root would have to guess how, and
+/// guessing wrong silently changes which files are found.
+pub fn stored_roots(index: &Index, index_path: &Path) -> Result<Vec<Root>> {
+    index
+        .roots()
+        .into_iter()
+        .map(|r| {
+            let source = Source::from_tag(&r.source).ok_or_else(|| {
+                anyhow!(
+                    "{}: the root {} is listed by `{}`, which this version of {CINDEX} does \
+                     not know -- upgrade it, or run `{CINDEX} --reset` and index again",
+                    index_path.display(),
+                    r.path,
+                    r.source
+                )
+            })?;
+            Ok(Root {
+                path: r.path,
+                source,
+            })
+        })
+        .collect()
+}
+
 /// One file to index.
 #[derive(Debug, Clone)]
 pub struct FileEntry {
@@ -66,6 +94,33 @@ pub struct FileEntry {
     pub len: u64,
     /// `None` only where the platform cannot say.
     pub mtime: Option<SystemTime>,
+    /// When the file was last put in place, renamed or given a new
+    /// modification time, as well as written -- where the platform keeps
+    /// track (Unix does). No part of the fingerprint.
+    pub ctime: Option<SystemTime>,
+}
+
+impl FileEntry {
+    fn new(path: PathBuf, meta: Option<&fs::Metadata>) -> FileEntry {
+        FileEntry {
+            path,
+            len: meta.map_or(0, fs::Metadata::len),
+            mtime: meta.and_then(|m| m.modified().ok()),
+            ctime: meta.and_then(ctime),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn ctime(meta: &fs::Metadata) -> Option<SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let secs = u64::try_from(meta.ctime()).ok()?;
+    let nanos = u32::try_from(meta.ctime_nsec()).ok()?;
+    UNIX_EPOCH.checked_add(std::time::Duration::new(secs, nanos))
+}
+#[cfg(not(unix))]
+fn ctime(_: &fs::Metadata) -> Option<SystemTime> {
+    None
 }
 
 /// The files under a set of roots at one moment.
@@ -188,43 +243,86 @@ fn fingerprint(roots: &[Root], files: &[FileEntry]) -> u64 {
     h.0
 }
 
-/// Every regular file under `root`, in path order, appended to `files`.
-fn walk(root: &str, opts: &ListOptions, files: &mut Vec<FileEntry>, too_large: &mut usize) {
-    let it = WalkDir::new(root)
-        .follow_links(false)
-        .sort_by_file_name()
-        .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_str().is_some_and(skip_name));
-    for entry in it {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(err) => {
-                // A directory we cannot enter is worth a line even without
-                // --verbose; the user would otherwise never know.
-                eprintln!("{CINDEX}: {err}");
+/// Where a listing goes, and on whose behalf it is made.
+struct Lister<'a> {
+    /// The program that messages come from.
+    program: &'a str,
+    opts: &'a ListOptions,
+    files: Vec<FileEntry>,
+    too_large: usize,
+}
+
+impl Lister<'_> {
+    /// Add a file, unless it is over the size limit.
+    fn add(&mut self, file: FileEntry) {
+        if file.len > self.opts.max_file_bytes {
+            eprintln!(
+                "{}: {}: {} bytes is over the {}-byte limit, skipping",
+                self.program,
+                file.path.display(),
+                file.len,
+                self.opts.max_file_bytes
+            );
+            self.too_large += 1;
+        } else {
+            self.files.push(file);
+        }
+    }
+
+    /// Every regular file under `root`, in path order.
+    fn walk(&mut self, root: &str) {
+        let it = WalkDir::new(root)
+            .follow_links(false)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_entry(|e| e.depth() == 0 || !e.file_name().to_str().is_some_and(skip_name));
+        for entry in it {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(err) => {
+                    // A directory we cannot enter is worth a line even without
+                    // --verbose; the user would otherwise never know.
+                    eprintln!("{}: {err}", self.program);
+                    continue;
+                }
+            };
+            if !entry.file_type().is_file() {
                 continue;
             }
-        };
-        if !entry.file_type().is_file() {
-            continue;
+            let meta = entry.metadata().ok();
+            self.add(FileEntry::new(entry.into_path(), meta.as_ref()));
         }
-        let meta = entry.metadata().ok();
-        let len = meta.as_ref().map_or(0, fs::Metadata::len);
-        if len > opts.max_file_bytes {
-            eprintln!(
-                "{CINDEX}: {}: {len} bytes is over the {}-byte limit, skipping",
-                entry.path().display(),
-                opts.max_file_bytes
-            );
-            *too_large += 1;
-            continue;
+    }
+
+    /// The files a version-control system listed under `root`, filtered by the
+    /// same rules a walk applies, in path order.
+    fn keep_listed(&mut self, root: &str, listed: Vec<PathBuf>) {
+        let start = self.files.len();
+        for path in listed {
+            // The same name rules as the walk, applied to every component below
+            // the root, so `.github/` and editor droppings are treated exactly as
+            // they are when walking (and as ripgrep treats them).
+            let hidden = path.strip_prefix(root).is_ok_and(|rel| {
+                rel.components()
+                    .any(|c| c.as_os_str().to_str().is_some_and(skip_name))
+            });
+            if hidden {
+                continue;
+            }
+            // The list may name a file deleted since, a symlink, or a submodule
+            // or nested-repository directory; only regular files are indexed, as
+            // with walking.
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            self.add(FileEntry::new(path, Some(&meta)));
         }
-        let mtime = meta.and_then(|m| m.modified().ok());
-        files.push(FileEntry {
-            path: entry.into_path(),
-            len,
-            mtime,
-        });
+        // A version-control system lists in its own order; sort so file ids are
+        // deterministic and path-ordered, as they are when walking.
+        self.files[start..].sort_by(|a, b| a.path.cmp(&b.path));
     }
 }
 
@@ -280,57 +378,6 @@ fn git_files(root: &str) -> GitList {
     GitList::Files(files)
 }
 
-/// The files a version-control system listed under `root`, filtered by the
-/// same rules a walk applies, in path order, appended to `files`.
-fn keep_listed(
-    root: &str,
-    listed: Vec<PathBuf>,
-    opts: &ListOptions,
-    files: &mut Vec<FileEntry>,
-    too_large: &mut usize,
-) {
-    let start = files.len();
-    for path in listed {
-        // The same name rules as the walk, applied to every component below
-        // the root, so `.github/` and editor droppings are treated exactly as
-        // they are when walking (and as ripgrep treats them).
-        let hidden = path.strip_prefix(root).is_ok_and(|rel| {
-            rel.components()
-                .any(|c| c.as_os_str().to_str().is_some_and(skip_name))
-        });
-        if hidden {
-            continue;
-        }
-        // The list may name a file deleted since, a symlink, or a submodule
-        // or nested-repository directory; only regular files are indexed, as
-        // with walking.
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let len = meta.len();
-        if len > opts.max_file_bytes {
-            eprintln!(
-                "{CINDEX}: {}: {len} bytes is over the {}-byte limit, skipping",
-                path.display(),
-                opts.max_file_bytes
-            );
-            *too_large += 1;
-            continue;
-        }
-        files.push(FileEntry {
-            path,
-            len,
-            mtime: meta.modified().ok(),
-        });
-    }
-    // A version-control system lists in its own order; sort so file ids are
-    // deterministic and path-ordered, as they are when walking.
-    files[start..].sort_by(|a, b| a.path.cmp(&b.path));
-}
-
 /// The newest modification time among `files`, if every one of them is a
 /// whole number of seconds -- the mark of a file system that cannot tell two
 /// quick writes apart. `None` if any file carries a sub-second time (the file
@@ -362,24 +409,33 @@ fn newest_if_coarse(files: &[FileEntry]) -> Option<SystemTime> {
 /// all out again. Better that the index stay as it was and the reason be
 /// given.
 pub fn snapshot(roots: &[Root], opts: &ListOptions) -> Result<Snapshot> {
+    snapshot_for(CINDEX, roots, opts)
+}
+
+/// [`snapshot`], with messages that come from `program`.
+pub fn snapshot_for(program: &str, roots: &[Root], opts: &ListOptions) -> Result<Snapshot> {
     let taken_at = SystemTime::now();
-    let mut files = Vec::new();
-    let mut too_large = 0usize;
+    let mut lister = Lister {
+        program,
+        opts,
+        files: Vec::new(),
+        too_large: 0,
+    };
     let mut newest_coarse_mtime = None;
     for root in roots {
-        let start = files.len();
+        let start = lister.files.len();
         match root.source {
-            Source::Walk => walk(&root.path, opts, &mut files, &mut too_large),
+            Source::Walk => lister.walk(&root.path),
             Source::Git => match git_files(&root.path) {
                 GitList::Files(listed) => {
-                    keep_listed(&root.path, listed, opts, &mut files, &mut too_large)
+                    lister.keep_listed(&root.path, listed);
                 }
                 GitList::NotARepo => {
                     eprintln!(
-                        "{CINDEX}: {}: not a git work tree, walking the directory instead",
+                        "{program}: {}: not a git work tree, walking the directory instead",
                         root.path
                     );
-                    walk(&root.path, opts, &mut files, &mut too_large);
+                    lister.walk(&root.path);
                 }
                 GitList::Unavailable(msg) => {
                     if opts.strict {
@@ -393,17 +449,17 @@ pub fn snapshot(roots: &[Root], opts: &ListOptions) -> Result<Snapshot> {
                     // very files --git was meant to exclude, so the user
                     // should see why.
                     eprintln!(
-                        "{CINDEX}: {}: could not use git, walking the directory instead",
+                        "{program}: {}: could not use git, walking the directory instead",
                         root.path
                     );
                     for line in msg.lines() {
-                        eprintln!("{CINDEX}:   {line}");
+                        eprintln!("{program}:   {line}");
                     }
-                    walk(&root.path, opts, &mut files, &mut too_large);
+                    lister.walk(&root.path);
                 }
             },
             Source::P4 => match p4::files(&root.path) {
-                Ok(listed) => keep_listed(&root.path, listed, opts, &mut files, &mut too_large),
+                Ok(listed) => lister.keep_listed(&root.path, listed),
                 Err(e) => bail!(
                     "{}: Perforce could not list the files ({e}). The index is as it was; \
                      `{CINDEX} --walk` would index this directory by walking it instead",
@@ -411,13 +467,13 @@ pub fn snapshot(roots: &[Root], opts: &ListOptions) -> Result<Snapshot> {
                 ),
             },
         }
-        newest_coarse_mtime = newest_coarse_mtime.max(newest_if_coarse(&files[start..]));
+        newest_coarse_mtime = newest_coarse_mtime.max(newest_if_coarse(&lister.files[start..]));
     }
-    let fingerprint = fingerprint(roots, &files);
+    let fingerprint = fingerprint(roots, &lister.files);
     Ok(Snapshot {
         roots: roots.to_vec(),
-        files,
-        too_large,
+        files: lister.files,
+        too_large: lister.too_large,
         taken_at,
         fingerprint,
         newest_coarse_mtime,
@@ -434,6 +490,7 @@ mod tests {
             path: PathBuf::from(path),
             len,
             mtime: Some(UNIX_EPOCH + Duration::new(secs, nanos)),
+            ctime: None,
         }
     }
 

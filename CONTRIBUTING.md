@@ -53,6 +53,8 @@ platform-specific, expect the other platform to have an opinion.
   github.com/google/codesearch/cmd/{cindex,csearch}@v1.2.0` provides them), and
   CI sets `CSEARCH_RS_REQUIRE_ORIGINAL=1` so that there a missing original is
   a failure, not a skip.
+- `tests/search.rs` pins what `csearch-rs` prints, and `tests/fresh.rs` compares
+  `--fresh` with a rebuild followed by the same search.
 - `tests/refresh.rs`, `tests/listing_source.rs`, `tests/githead.rs` and
   `tests/hooks.rs` cover keeping an index fresh: what counts as a change, how
   each root is listed, the lock, and `cindex-rs --hook` as git, Mercurial and a

@@ -1,18 +1,23 @@
 //! csearch-rs — regexp search over a cindex-rs index.
 //!
-//!   csearch-rs [-c] [-f FILEREGEXP] [-h] [-i] [-l] [-n] [--brute] [--verbose] REGEXP
+//!   csearch-rs [-c] [-f FILEREGEXP] [-h] [-i] [-l] [-n] [-m N]
+//!              [-A N] [-B N] [-C N] [--fresh] [--brute] [--verbose]
+//!              REGEXP [PATH]...
 
-use anyhow::{Context, Result};
+use anyhow::{Context as _, Result};
 use clap::{ArgAction, Parser};
+use csearch::fresh::{self, Fresh};
+use csearch::grep::{Context, Format, Grep, Target, GROUP_SEPARATOR};
 use csearch::names::{CINDEX, CSEARCH};
 use csearch::paths::{default_index_path, with_upgrade_notes};
 use csearch::read::Index;
-use csearch::regexp;
+use csearch::regexp::{self, LineMatcher};
+use csearch::scope::Scope;
+use csearch::stamp;
 use rayon::prelude::*;
-use regex::bytes::{Regex, RegexBuilder};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 #[derive(Parser, Debug)]
@@ -43,6 +48,23 @@ struct Args {
     /// Print line numbers.
     #[arg(short = 'n')]
     line_numbers: bool,
+    /// Stop after N matching lines in each file.
+    #[arg(short = 'm', long, value_name = "N")]
+    max_count: Option<usize>,
+    /// Print N lines after each matching line as well.
+    #[arg(short = 'A', long, value_name = "N")]
+    after_context: Option<usize>,
+    /// Print N lines before each matching line as well.
+    #[arg(short = 'B', long, value_name = "N")]
+    before_context: Option<usize>,
+    /// Print N lines on both sides of each matching line; -A or -B, if
+    /// given, decides for its own side.
+    #[arg(short = 'C', long, value_name = "N")]
+    context: Option<usize>,
+    /// Find what is in the files now, without rebuilding the index: list
+    /// them again, and search the new and changed ones as well.
+    #[arg(long)]
+    fresh: bool,
     /// Skip the index and grep every file (for benchmarking).
     #[arg(long)]
     brute: bool,
@@ -59,105 +81,58 @@ struct Args {
     /// Worker threads (default: all cores).
     #[arg(short = 'j', long)]
     threads: Option<usize>,
-    /// Regular expression to search for.
+    /// Regular expression to search for, within one line at a time.
     regexp: String,
+    /// Search only files at or below these paths, and print their names the
+    /// way the path was typed (default: every file in the index).
+    #[arg(value_name = "PATH")]
+    paths: Vec<PathBuf>,
 }
 
-struct Grep {
-    re: Regex,
-    count: bool,
-    list: bool,
-    names: bool,
-    line_numbers: bool,
-    /// Indexed files that no longer exist, or could not be read: counted
-    /// here and reported once at the end, so a stale index is never silent.
-    missing: AtomicUsize,
-    unreadable: AtomicUsize,
-}
-
-impl Grep {
-    /// Grep one file by name; returns its output (empty if no match) and match count.
-    fn file(&self, name: &str) -> (Vec<u8>, usize) {
-        match std::fs::read(name) {
-            Ok(data) => self.grep_bytes(name, &data),
-            Err(e) => {
-                let counter = if e.kind() == io::ErrorKind::NotFound {
-                    &self.missing
-                } else {
-                    &self.unreadable
-                };
-                counter.fetch_add(1, Ordering::Relaxed);
-                (Vec::new(), 0)
-            }
+impl Args {
+    fn format(&self) -> Format {
+        let around = |side: Option<usize>| side.or(self.context);
+        let (before, after) = (around(self.before_context), around(self.after_context));
+        Format {
+            count: self.count,
+            list: self.list_files,
+            names: !self.no_names,
+            line_numbers: self.line_numbers,
+            context: (before.is_some() || after.is_some()).then(|| Context {
+                before: before.unwrap_or(0),
+                after: after.unwrap_or(0),
+            }),
+            max_count: self.max_count,
         }
     }
+}
 
-    /// Grep an in-memory file. At most one hit is counted per line, like
-    /// `grep -c`, and the output is formatted per the flags.
-    fn grep_bytes(&self, name: &str, data: &[u8]) -> (Vec<u8>, usize) {
-        let mut out = Vec::new();
-        let mut matches = 0usize;
-        let mut pos = 0usize;
-        let mut line_no = 1usize;
-        let mut line_counted_to = 0usize;
-        // A file that is empty or ends in '\n' has no line after that final
-        // newline, but the regex engine will still report an empty match
-        // there for patterns like `$`, `^$` or `x*`. Such a match belongs to
-        // a line that does not exist; grep never reports it, so neither do we.
-        let no_line_at_end = data.is_empty() || data.ends_with(b"\n");
-        while pos < data.len() {
-            let Some(m) = self.re.find_at(data, pos) else {
-                break;
-            };
-            if no_line_at_end && m.start() >= data.len() {
-                break;
-            }
-            let start = memchr::memrchr(b'\n', &data[..m.start()]).map_or(0, |i| i + 1);
-            let end = memchr::memchr(b'\n', &data[m.end()..]).map_or(data.len(), |i| m.end() + i);
-            matches += 1;
-            if self.list {
-                break;
-            }
-            if !self.count {
-                if self.names {
-                    out.extend_from_slice(name.as_bytes());
-                    out.push(b':');
-                }
-                if self.line_numbers {
-                    line_no += memchr::memchr_iter(b'\n', &data[line_counted_to..start]).count();
-                    line_counted_to = start;
-                    out.extend_from_slice(line_no.to_string().as_bytes());
-                    out.push(b':');
-                }
-                out.extend_from_slice(&data[start..end]);
-                out.push(b'\n');
-            }
-            pos = end + 1;
-        }
-        if matches > 0 {
-            if self.list {
-                out.extend_from_slice(name.as_bytes());
-                out.push(b'\n');
-            } else if self.count {
-                if self.names {
-                    out.extend_from_slice(name.as_bytes());
-                    out.push(b':');
-                }
-                out.extend_from_slice(matches.to_string().as_bytes());
-                out.push(b'\n');
-            }
-        }
-        (out, matches)
+/// Files are searched in parallel batches, the results of one being written
+/// while the next is searched. The first batch is small, so that the first
+/// lines appear at once. While there is little to write, batches double in
+/// size: every one of them ends with all threads waiting for the last file.
+const FIRST_BATCH: usize = 64;
+const LARGEST_BATCH: usize = 2048;
+/// A batch with this much output or more is followed by a small one, which
+/// keeps what is waiting to be written from piling up.
+const PLENTY_OF_OUTPUT: usize = 1 << 20;
+
+/// How many files to search after a batch of `size` that produced `output`
+/// bytes.
+fn next_batch(size: usize, output: usize) -> usize {
+    if output < PLENTY_OF_OUTPUT {
+        (size * 2).min(LARGEST_BATCH)
+    } else {
+        FIRST_BATCH
     }
 }
 
-/// Candidates grepped per parallel batch. Small enough that a batch of
-/// worst-case output stays modest; large enough to keep every core busy.
-const CHUNK: usize = 64;
-
-/// Grep one batch of candidates in parallel; results come back in order.
-fn grep_chunk(grep: &Grep, names: &[&str]) -> Vec<(Vec<u8>, usize)> {
-    names.par_iter().map(|n| grep.file(n)).collect()
+/// Take the next `size` files off the front of `rest` and search them in
+/// parallel; results come back in order. `None` when there are none left.
+fn search_batch(grep: &Grep, rest: &mut &[Target], size: usize) -> Option<Vec<(Vec<u8>, usize)>> {
+    let (batch, after) = rest.split_at(size.min(rest.len()));
+    *rest = after;
+    (!batch.is_empty()).then(|| batch.par_iter().map(|t| grep.file(t)).collect())
 }
 
 /// `csearch-rs ... | head` closes our stdout early. That is the reader being
@@ -184,6 +159,25 @@ fn main() {
     std::process::exit(code);
 }
 
+/// The files to search with --fresh, in order: those the index picked, if it
+/// still describes them, and those it does not describe, which have to be
+/// vetted. With --brute the index picked them all.
+fn fresh_candidates<'a>(
+    fresh: &'a Fresh,
+    picked: &[u32],
+    idx: &Index,
+) -> impl Iterator<Item = (&'a str, bool)> {
+    let mut is_picked = vec![false; idx.num_files() as usize];
+    for &id in picked {
+        is_picked[id as usize] = true;
+    }
+    fresh
+        .files
+        .iter()
+        .filter(move |file| file.id.map_or(true, |id| is_picked[id as usize]))
+        .map(|file| (file.name.as_str(), file.id.is_none()))
+}
+
 fn run() -> Result<i32> {
     let args = Args::parse();
     let t0 = Instant::now();
@@ -193,13 +187,7 @@ fn run() -> Result<i32> {
             .build_global()?;
     }
 
-    // crlf: `$` must match before "\r\n" as well as "\n", or every
-    // end-of-line anchor silently fails on Windows-edited files.
-    let re = RegexBuilder::new(&args.regexp)
-        .case_insensitive(args.ignore_case)
-        .multi_line(true)
-        .crlf(true)
-        .build()
+    let matcher = LineMatcher::new(&args.regexp, args.ignore_case)
         .with_context(|| format!("bad regexp {:?}", args.regexp))?;
     let file_re = match &args.file_regexp {
         Some(f) => Some(regex::Regex::new(f).with_context(|| format!("bad -f regexp {f:?}"))?),
@@ -210,6 +198,10 @@ fn run() -> Result<i32> {
     if args.verbose {
         eprintln!("index: {}", index_path.display());
     }
+    // Read before the index is opened. If a build replaces both in between,
+    // this stamp is the older of the two, and older only means that more
+    // files count as changed.
+    let stamp = args.fresh.then(|| stamp::read(&index_path)).flatten();
     let idx = Index::open(&index_path).map_err(|e| {
         // No index at all is how an upgrade from 0.2 first shows itself: the
         // old one is still there, under the original csearch's file name.
@@ -222,11 +214,14 @@ fn run() -> Result<i32> {
     // One line if a git root has moved since the index was built, so a stale
     // result set is never silently trusted. HEAD only, and read from the
     // repository's files: no process is started on the way to a search.
-    if let Some(msg) = csearch::stamp::staleness(&index_path) {
-        eprintln!("{msg}");
+    // --fresh makes up for whatever happened since, so there it means nothing.
+    if !args.fresh {
+        if let Some(msg) = stamp::staleness(&index_path) {
+            eprintln!("{msg}");
+        }
     }
 
-    let candidates: Vec<u32> = if args.brute {
+    let picked: Vec<u32> = if args.brute {
         (0..idx.num_files()).collect()
     } else {
         let hir = regexp::parse(&args.regexp, args.ignore_case)?;
@@ -236,71 +231,98 @@ fn run() -> Result<i32> {
         }
         idx.posting_query(&q)
     };
-    let candidates: Vec<&str> = candidates
-        .into_iter()
-        .map(|id| idx.name(id))
-        .filter(|n| file_re.as_ref().map_or(true, |r| r.is_match(n)))
-        .collect();
+    let fresh = if args.fresh {
+        let fresh = fresh::list(&idx, &index_path, stamp.as_ref())?;
+        if args.verbose {
+            eprintln!("fresh: {} new or changed files", fresh.changed());
+        }
+        Some(fresh)
+    } else {
+        None
+    };
+    let roots = match &fresh {
+        Some(fresh) => fresh.roots.clone(),
+        None => idx.roots().into_iter().map(|r| r.path).collect(),
+    };
+    let scope = Scope::new(&args.paths, &roots, &index_path)?;
+    let wanted = |name: &str| file_re.as_ref().map_or(true, |r| r.is_match(name));
+    let target = |(name, vet)| {
+        let label = scope.label(name).filter(|_| wanted(name))?;
+        Some(Target { name, label, vet })
+    };
+    let candidates: Vec<Target> = match &fresh {
+        Some(fresh) => fresh_candidates(fresh, &picked, &idx)
+            .filter_map(target)
+            .collect(),
+        None => picked
+            .iter()
+            .map(|&id| (idx.name(id), false))
+            .filter_map(target)
+            .collect(),
+    };
     if args.verbose {
         eprintln!(
             "candidates: {} of {} files ({:.2?})",
             candidates.len(),
-            idx.num_files(),
+            fresh
+                .as_ref()
+                .map_or(idx.num_files() as usize, |f| f.files.len()),
             t0.elapsed()
         );
     }
 
-    let grep = Grep {
-        re,
-        count: args.count,
-        list: args.list_files,
-        names: !args.no_names,
-        line_numbers: args.line_numbers,
-        missing: AtomicUsize::new(0),
-        unreadable: AtomicUsize::new(0),
-    };
-
-    // Grep in chunks, in candidate (path) order, writing each chunk while
-    // rayon greps the next one. Memory is bounded by two chunks of output
+    let grep = Grep::new(matcher, args.format());
+    // Search in batches, in candidate (path) order, writing each batch while
+    // rayon searches the next one. Memory is bounded by two batches of output
     // rather than every match in the corpus, and the first lines appear as
-    // soon as the first chunk is done -- both matter for `csearch-rs . | head`.
+    // soon as the first batch is done -- both matter for `csearch-rs . | head`.
     // Stdout is not locked across the loop: a lock guard is not Send, and the
     // writer runs inside rayon::join.
     let mut w = io::BufWriter::with_capacity(1 << 16, io::stdout());
     let mut total = 0usize;
     let mut files = 0usize;
-    let mut chunks = candidates.chunks(CHUNK);
-    let mut pending = chunks.next().map(|c| grep_chunk(&grep, c));
+    // With `-m 0` there is nothing to find, and no reason to open a file.
+    let mut rest = match args.max_count {
+        Some(0) => &[][..],
+        _ => &candidates[..],
+    };
+    let mut size = FIRST_BATCH;
+    let mut pending = search_batch(&grep, &mut rest, size);
     while let Some(done) = pending.take() {
-        let next = chunks.next();
+        size = next_batch(size, done.iter().map(|(out, _)| out.len()).sum());
         let (written, following) = rayon::join(
             || -> io::Result<()> {
                 for (out, n) in &done {
-                    if *n > 0 {
-                        files += 1;
-                        total += n;
+                    if *n == 0 {
+                        continue;
                     }
-                    if !out.is_empty() {
-                        quiet_on_closed_pipe(w.write_all(out))?;
+                    if files > 0 && grep.separates_files() {
+                        quiet_on_closed_pipe(w.write_all(GROUP_SEPARATOR))?;
                     }
+                    files += 1;
+                    total += n;
+                    quiet_on_closed_pipe(w.write_all(out))?;
                 }
-                Ok(())
+                // What was found is of use now, not when the buffer is full.
+                quiet_on_closed_pipe(w.flush())
             },
-            || next.map(|c| grep_chunk(&grep, c)),
+            || search_batch(&grep, &mut rest, size),
         );
         written?;
         pending = following;
     }
-    quiet_on_closed_pipe(w.flush())?;
     let missing = grep.missing.load(Ordering::Relaxed);
     let unreadable = grep.unreadable.load(Ordering::Relaxed);
-    if missing > 0 {
+    // With --fresh a file that is missing went away a moment ago, and one that
+    // could not be read may well not be in the index.
+    if missing > 0 && !args.fresh {
         eprintln!(
             "{CSEARCH}: {missing} indexed file(s) no longer exist -- run {CINDEX} to refresh the index"
         );
     }
     if unreadable > 0 {
-        eprintln!("{CSEARCH}: {unreadable} indexed file(s) could not be read");
+        let which = if args.fresh { "" } else { "indexed " };
+        eprintln!("{CSEARCH}: {unreadable} {which}file(s) could not be read");
     }
     if args.verbose {
         eprintln!("{total} matches in {files} files ({:.2?})", t0.elapsed());
@@ -312,92 +334,15 @@ fn run() -> Result<i32> {
 mod tests {
     use super::*;
 
-    fn grep(
-        pattern: &str,
-        data: &[u8],
-        count: bool,
-        list: bool,
-        names: bool,
-        line_numbers: bool,
-    ) -> (String, usize) {
-        let re = RegexBuilder::new(pattern)
-            .multi_line(true)
-            .crlf(true)
-            .build()
-            .unwrap();
-        let g = Grep {
-            re,
-            count,
-            list,
-            names,
-            line_numbers,
-            missing: AtomicUsize::new(0),
-            unreadable: AtomicUsize::new(0),
-        };
-        let (out, n) = g.grep_bytes("f", data);
-        (String::from_utf8(out).unwrap(), n)
-    }
-
-    fn count(pattern: &str, data: &[u8]) -> usize {
-        grep(pattern, data, true, false, false, false).1
-    }
-
     #[test]
-    fn no_phantom_line_after_final_newline() {
-        // Regression: the loop ran once more at pos == len, where the engine
-        // reports an empty match after the trailing newline -- a line grep
-        // never sees. Expected values are what `grep -Ec` prints.
-        assert_eq!(count("x*", b"abc\n"), 1);
-        assert_eq!(count("$", b"abc\n"), 1);
-        assert_eq!(count("^$", b"abc\n"), 0);
-        assert_eq!(count("^$", b"a\n\nb\n"), 1);
-        assert_eq!(count("^", b"a\nb\n"), 2);
-        assert_eq!(count("x*", b""), 0);
-        assert_eq!(count("$", b""), 0);
-        // A final line without a newline is still a line.
-        assert_eq!(count("x*", b"abc"), 1);
-        assert_eq!(count("$", b"abc"), 1);
-        assert_eq!(count("c$", b"abc"), 1);
-        assert_eq!(count("^$", b"a\n"), 0);
-    }
-
-    #[test]
-    fn crlf_line_endings_anchor_correctly() {
-        // Windows-edited files: `$` must match before "\r\n", as grep does.
-        assert_eq!(count("foo$", b"foo\r\nbar\r\n"), 1);
-        assert_eq!(count("^bar$", b"foo\r\nbar\r\n"), 1);
-        assert_eq!(count("^$", b"a\r\n\r\nb\r\n"), 1);
-        assert_eq!(count("^$", b"a\r\nb\r\n"), 0);
-    }
-
-    #[test]
-    fn one_hit_per_line() {
-        assert_eq!(count("a", b"aaa\naa\nb\n"), 2);
-        let (out, _) = grep("a", b"aaa\n", false, false, false, false);
-        assert_eq!(out, "aaa\n");
-    }
-
-    #[test]
-    fn output_formats() {
-        let text = b"hit one\nmiss\nmiss\nhit four\n\n\nhit 7, hit again\nmiss\nhit nine";
-        let (out, n) = grep("hit", text, false, false, false, true);
-        assert_eq!(n, 4);
-        assert_eq!(
-            out,
-            "1:hit one\n4:hit four\n7:hit 7, hit again\n9:hit nine\n"
-        );
-
-        let (out, _) = grep("hit", b"hit\n", false, false, true, true);
-        assert_eq!(out, "f:1:hit\n");
-
-        let (out, n) = grep("hit", b"hit\nhit\n", true, false, true, false);
-        assert_eq!((out.as_str(), n), ("f:2\n", 2));
-
-        // -l stops at the first hit.
-        let (out, n) = grep("hit", b"hit\nhit\n", false, true, true, false);
-        assert_eq!((out.as_str(), n), ("f\n", 1));
-
-        let (out, n) = grep("zzz", b"hit\n", true, false, true, false);
-        assert_eq!((out.as_str(), n), ("", 0));
+    fn batches_grow_until_there_is_much_to_write() {
+        let mut sizes = vec![FIRST_BATCH];
+        for _ in 0..7 {
+            sizes.push(next_batch(*sizes.last().unwrap(), 0));
+        }
+        assert_eq!(sizes, [64, 128, 256, 512, 1024, 2048, 2048, 2048]);
+        assert_eq!(next_batch(512, (1 << 20) - 1), 1024);
+        assert_eq!(next_batch(512, 1 << 20), 64);
+        assert_eq!(next_batch(2048, 5 << 20), 64);
     }
 }

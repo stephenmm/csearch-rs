@@ -12,7 +12,9 @@
 //! of their own (see [`names`]), so this can be installed next to the
 //! original without either disturbing the other.
 
+pub mod fresh;
 pub mod githead;
+pub mod grep;
 pub mod hook;
 pub mod listing;
 pub mod lock;
@@ -22,6 +24,7 @@ pub mod paths;
 pub mod query;
 pub mod read;
 pub mod regexp;
+pub mod scope;
 pub mod stamp;
 pub mod trigram;
 pub mod varint;

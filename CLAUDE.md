@@ -57,7 +57,11 @@ Rust-heavy corpus scores higher.
 src/names.rs     every name the project installs; nothing else spells them
 src/trigram.rs   AVX2/scalar trigram packing, file validation, bitmap dedup
 src/query.rs     boolean trigram Query (And/Or/All/None) + simplification
-src/regexp.rs    regexp -> Query analysis (port of Cox's index/regexp.go)
+src/regexp.rs    pattern -> one line at a time; its matcher; regexp -> Query
+                 analysis (port of Cox's index/regexp.go)
+src/grep.rs      matching and printing one file: hits, context, -m, -c, -l
+src/scope.rs     the PATHs a search is limited to, and names as typed
+src/fresh.rs     --fresh: list the roots again, tell what the index still covers
 src/write.rs     parallel index builder + on-disk format; planning the roots
 src/read.rs      mmap reader, delta-varint posting lists, query evaluation
 src/varint.rs    varint encode/decode
@@ -75,7 +79,10 @@ tests/common/mod.rs        the built binaries + sealed test environments
 tests/index_roundtrip.rs   end-to-end index + query round trip
 tests/cli.rs               drives the real binaries (roots, exit codes, pipes)
 tests/corruption.rs        every field of an index damaged in turn
-tests/superset.rs          randomised: matches are always candidates
+tests/superset.rs          randomised: matches are always candidates; a file
+                           searched whole finds the lines that match alone
+tests/search.rs            what csearch-rs prints: lines, PATHs, context, order
+tests/fresh.rs             --fresh prints what a rebuild and a search would
 tests/git_listing.rs       --git: the file list comes from git
 tests/listing_source.rs    the index remembers how each root is listed
 tests/refresh.rs           --if-changed, --background, the lock, staleness
@@ -130,14 +137,14 @@ own empty server with `P4PORT=rsh:p4d -r ROOT -i`: no daemon, no port.
 
 ## Status
 
-Complete and verified. 146 tests (one of them Unix-only); CI builds and tests
+Complete and verified. 188 tests (7 of them Unix-only); CI builds and tests
 on Linux, Windows and macOS, gating on rustfmt and clippy before the suite.
 
 **Correctness.** Per-file match counts are identical to the Go original on
 11/11 patterns across two corpora, and to `grep -Ec` on every pattern tried.
 `tests/superset.rs` checks the guarantee the design rests on -- every file a
 regexp matches is among the candidates the index returns -- over randomised
-corpora and patterns; 8,000 checks have produced no false negatives. The
+corpora and patterns; 40,000 checks have produced no false negatives. The
 static Linux and Windows binaries return byte-identical results on the same
 tree.
 
@@ -152,10 +159,19 @@ of wedging every future run.
 
 **Behaviour.** Output matches grep where the two overlap: one match counted per
 line, CRLF-aware anchors, no phantom line after a trailing newline, quiet exit
-on a closed pipe. Results stream in ordered batches of 64 rather than being
+on a closed pipe. Results stream in ordered batches rather than being
 buffered whole, which bounds memory and lets the first lines appear before the
-search finishes. Read and permission errors are reported without `--verbose`;
+search finishes. Batches start at 64 files and double to 2,048 while they
+produce under 1 MiB, because each one ends with every thread waiting for the
+last file. Read and permission errors are reported without `--verbose`;
 `csearch-rs` says once if indexed files have since been deleted.
+
+**One line at a time.** Since 0.6. A file is searched whole, in one pass, but
+no match contains a newline: `src/regexp.rs` takes it out of every class in the
+parsed pattern and refuses a pattern that asks for one. The matcher and the
+trigram query are made from that same form. The `regex` crate takes only
+pattern text, so the matcher is built on `regex-automata`, the engine inside
+it, with the settings `regex` uses.
 
 **Coexistence.** Since 0.3 the binaries, index file and environment variable
 have names of their own, and the original's are never read, written or
@@ -177,7 +193,11 @@ root is listed, so a refresh lists it the same way; a kernel lock makes
 refreshes of one index take turns, and a burst of hooks collapses to one
 running and one waiting. A hook that cannot list a root the way the index
 records leaves the index alone instead of walking. Design:
-`docs/design/refresh-from-any-vcs.md`.
+`docs/design/refresh-from-any-vcs.md`. Since 0.6 the stamp also says how many
+files could not be read, and an index that lacks any is never up to date; and
+`csearch-rs --fresh` uses the stamp's time to tell which files of a new listing
+the index still describes. On Unix it looks at a file's ctime as well as its
+mtime, so an older file moved into place counts as changed.
 
 **Perforce.** Since 0.5. Perforce has no client-side hooks at all (triggers
 are server-side, `p4 aliases` cannot run a program), so its "hook" is the

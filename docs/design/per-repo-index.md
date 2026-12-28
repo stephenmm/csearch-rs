@@ -104,10 +104,10 @@ Built on the per-project index:
   `post-commit` and `post-rewrite`, each running
   `cindex-rs --local --if-changed --background`, into the repository's hooks
   directory (honouring `core.hooksPath`). It leaves foreign hooks alone —
-  overwriting only files carrying the `csearch-rs` marker, which includes
-  hooks installed before the binaries were renamed — and implies `--local` so
-  the initial index is built. `--uninstall-hooks` removes only the marked
-  ones.
+  overwriting only files that are, apart from the program's path, exactly a
+  script it writes or once wrote (until 0.6: any file carrying the
+  `csearch-rs` marker) — and implies `--local` so the initial index is built.
+  `--uninstall-hooks` removes only those.
 - **`csearch-rs` staleness note**: a one-line stderr warning when a stamped
   root's `HEAD` has moved since the build. HEAD-only, so it costs one
   `git rev-parse` per stamped root and nothing for a non-git index. It does

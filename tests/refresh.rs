@@ -760,3 +760,101 @@ fn background_lets_go_of_whoever_started_it() {
     // Let it finish before the directory it is working in is removed.
     drop(lock::acquire(&index, || {}));
 }
+
+#[cfg(unix)]
+#[test]
+fn files_that_could_not_be_read_are_tried_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let chmod = |path: &Path, mode: u32| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let (_dir, root, home) = plain_scene();
+    let secrets = [root.join("s1.txt"), root.join("s2.txt")];
+    for path in &secrets {
+        fs::write(path, "secret\n").unwrap();
+    }
+    // Skipped for what is in it, and no reason to look again.
+    fs::write(root.join("blob.txt"), b"binary\0").unwrap();
+    settle(&root);
+    for path in &secrets {
+        chmod(path, 0o000);
+    }
+    if fs::read(&secrets[0]).is_ok() {
+        eprintln!("skipping: this user can read the files anyway (root?)");
+        return;
+    }
+    let build = |args: &[&str]| {
+        let out = run_from(CINDEX, &root, &home, args);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        text(&out.stderr)
+    };
+    let note = |files: &str| {
+        format!(
+            "{}: {files} could not be read; the next refresh will try again",
+            csearch::names::CINDEX
+        )
+    };
+    let err = build(&["--local"]);
+    let lines: Vec<&str> = err.lines().collect();
+    let summary = lines
+        .iter()
+        .position(|l| l.contains("files indexed (3 skipped)"))
+        .unwrap_or_else(|| panic!("no summary in {err}"));
+    assert_eq!(lines[summary + 1], note("2 files"));
+
+    // Nothing has changed, and still the index is not up to date.
+    chmod(&secrets[0], 0o644);
+    let refresh = ["--local", "--if-changed", "--verbose"];
+    let err = build(&refresh);
+    assert!(
+        err.contains("rebuilding: some files could not be read"),
+        "{err}"
+    );
+    assert!(err.contains(&note("1 file")), "{err}");
+    assert!(finds(&root, &home, "secret", "s1.txt"));
+    assert!(!finds(&root, &home, "secret", "s2.txt"));
+
+    // --fresh works with such an index: it knows what has not changed, and
+    // reads the file that the index lacks as soon as that is possible.
+    let fresh = |pattern: &str| {
+        let out = run_from(CSEARCH, &root, &home, &["--fresh", "-l", pattern]);
+        (text(&out.stdout).lines().count(), text(&out.stderr))
+    };
+    let unreadable = format!("{}: 1 file(s) could not be read\n", csearch::names::CSEARCH);
+    assert_eq!(fresh("secret"), (1, unreadable));
+    chmod(&secrets[1], 0o644);
+    assert_eq!(fresh("secret"), (2, String::new()));
+
+    // A hook looks again as well. After that everything has been read, and
+    // the binary file is not held against the index.
+    let err = build(&["--hook", "--verbose"]);
+    assert!(err.contains("rebuilding: "), "{err}");
+    assert!(!err.contains("could not be read; "), "{err}");
+    assert!(finds(&root, &home, "secret", "s2.txt"));
+    let err = build(&refresh);
+    assert!(err.contains("up to date"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_index_that_lacks_a_file_still_knows_its_repository() {
+    use std::os::unix::fs::PermissionsExt;
+    if !have_git() {
+        eprintln!("skipping: git not on PATH");
+        return;
+    }
+    let (_dir, root, home) = scene();
+    let secret = root.join("secret.txt");
+    fs::write(&secret, "secret\n").unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&secret).is_ok() {
+        eprintln!("skipping: this user can read the file anyway (root?)");
+        return;
+    }
+    let out = run_from(CINDEX, &root, &home, &["--local"]);
+    assert!(text(&out.stderr).contains("1 file could not be read"));
+    let search = || text(&run_from(CSEARCH, &root, &home, &["alpha"]).stderr);
+    assert_eq!(search(), "");
+    assert!(git(&root, &["commit", "-q", "--allow-empty", "-m", "on"]));
+    assert!(search().contains("behind HEAD in 1 root"), "{}", search());
+}

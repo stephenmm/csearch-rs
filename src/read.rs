@@ -168,6 +168,10 @@ impl Index {
         out
     }
 
+    /// The size of the index file.
+    pub fn num_bytes(&self) -> u64 {
+        self.map.len() as u64
+    }
     pub fn num_files(&self) -> u32 {
         self.nfiles
     }

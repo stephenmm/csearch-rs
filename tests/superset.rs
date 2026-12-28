@@ -11,9 +11,8 @@
 //! superset` runs more corpora.
 
 use csearch::read::Index;
-use csearch::regexp;
+use csearch::regexp::{self, LineMatcher};
 use csearch::write::{build_index, BuildOptions};
-use regex::bytes::RegexBuilder;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -51,8 +50,15 @@ fn gen_file(rng: &mut Rng) -> Vec<u8> {
             if w > 0 {
                 out.push(b' ');
             }
-            for _ in 0..1 + rng.below(7) {
-                out.push(ALPHABET[rng.below(ALPHABET.len())]);
+            let word: Vec<u8> = (0..1 + rng.below(7))
+                .map(|_| ALPHABET[rng.below(ALPHABET.len())])
+                .collect();
+            // Now and then a long run of one short word, for the counted
+            // repeats to match.
+            if word.len() < 4 && rng.chance(10) {
+                out.extend(word.repeat(4 + rng.below(12)));
+            } else {
+                out.extend(word);
             }
         }
         if rng.chance(10) {
@@ -72,13 +78,15 @@ fn gen_file(rng: &mut Rng) -> Vec<u8> {
 fn literal(rng: &mut Rng, files: &[Vec<u8>]) -> String {
     // Half the time lift a real substring, so matches actually happen and the
     // exact/prefix/suffix machinery sees strings that occur (including ones
-    // spanning a space, '\r' or '\n').
+    // with a space or '\r' in them). A newline ends the string: a pattern may
+    // not ask for one.
     if rng.chance(50) {
         let f = &files[rng.below(files.len())];
         if f.len() >= 3 {
             let len = 2 + rng.below(f.len().min(5) - 1);
             let start = rng.below(f.len() - len + 1);
-            return f[start..start + len].iter().map(|&b| b as char).collect();
+            let s: String = f[start..start + len].iter().map(|&b| b as char).collect();
+            return s.split('\n').max_by_key(|s| s.len()).unwrap().to_string();
         }
     }
     (0..2 + rng.below(4))
@@ -87,9 +95,16 @@ fn literal(rng: &mut Rng, files: &[Vec<u8>]) -> String {
 }
 
 fn atom(rng: &mut Rng, files: &[Vec<u8>], depth: u32) -> String {
-    let mut s = match rng.below(10) {
+    let mut s = match rng.below(11) {
         0..=4 => literal(rng, files),
-        5 => match rng.below(3) {
+        // An alternation of plain strings, some of them very short.
+        10 => {
+            let branches: Vec<String> = (0..2 + rng.below(3))
+                .map(|_| literal(rng, files).chars().take(1 + rng.below(2)).collect())
+                .collect();
+            format!("({})", branches.join("|"))
+        }
+        5 => match rng.below(5) {
             0 => {
                 let letters: String = (0..2 + rng.below(3))
                     .map(|_| ALPHABET[rng.below(ALPHABET.len())] as char)
@@ -97,6 +112,8 @@ fn atom(rng: &mut Rng, files: &[Vec<u8>], depth: u32) -> String {
                 format!("[{letters}]")
             }
             1 => "[a-d]".to_string(),
+            2 => r"\s".to_string(),
+            3 => r"[b\r\n]".to_string(),
             _ => "[^x]".to_string(), // a huge class: the analyser must treat it as "anything"
         },
         6 => ".".to_string(),
@@ -104,7 +121,11 @@ fn atom(rng: &mut Rng, files: &[Vec<u8>], depth: u32) -> String {
         _ => literal(rng, files),
     };
     if rng.chance(30) {
-        s.push_str(["*", "+", "?", "{2}", "{1,3}"][rng.below(5)]);
+        // `{9,}` and up are analysed by a shortcut; `{0,12}` lets them match.
+        let repeats = [
+            "*", "+", "?", "{2}", "{1,3}", "{2,}", "{3,9}", "{9}", "{10,}", "{0,12}",
+        ];
+        s = format!("(?:{s}){}", repeats[rng.below(repeats.len())]);
     }
     s
 }
@@ -178,14 +199,9 @@ fn candidates_are_a_superset_of_true_matches() {
 
         for _ in 0..200 {
             let (pat, icase) = pattern(&mut rng, &files);
-            let re = RegexBuilder::new(&pat)
-                .case_insensitive(icase)
-                .multi_line(true)
-                .crlf(true)
-                .build()
-                .unwrap_or_else(|e| {
-                    panic!("seed {seed}: generated an invalid pattern {pat:?}: {e}")
-                });
+            let re = LineMatcher::new(&pat, icase).unwrap_or_else(|e| {
+                panic!("seed {seed}: generated an invalid pattern {pat:?}: {e}")
+            });
             let query = regexp::regexp_query(&pat, icase)
                 .unwrap_or_else(|e| panic!("seed {seed}: analyser rejected {pat:?}: {e}"));
             let cands = idx.posting_query(&query);
@@ -199,7 +215,7 @@ fn candidates_are_a_superset_of_true_matches() {
             }
             let mut matched_any = false;
             for (i, content) in files.iter().enumerate() {
-                if !re.is_match(content) {
+                if re.find_end(content, 0).is_none() {
                     continue;
                 }
                 matched_any = true;
@@ -230,4 +246,70 @@ fn candidates_are_a_superset_of_true_matches() {
         nonempty * 5 > checks,
         "patterns rarely matched -- the test is vacuous ({nonempty}/{checks})"
     );
+}
+
+/// The numbers of the lines `re` finds in `data`, the way a search does: over
+/// the whole file at once.
+fn lines_found(re: &LineMatcher, data: &[u8]) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut pos = 0;
+    while let Some(at) = re.find_end(data, pos).filter(|_| pos < data.len()) {
+        if at == data.len() && data.ends_with(b"\n") {
+            break; // there is no line after the last newline
+        }
+        found.push(data[..at].iter().filter(|&&b| b == b'\n').count());
+        pos = match data[at..].iter().position(|&b| b == b'\n') {
+            Some(i) => at + i + 1,
+            None => data.len(),
+        };
+    }
+    found
+}
+
+#[test]
+fn a_line_is_found_if_and_only_if_it_matches_by_itself() {
+    // Searching a file in one go must come to the same as cutting it into
+    // lines and trying each. Files with a '\r' in them are left out: where a
+    // line ends is then a matter of what follows it.
+    let mut rng = Rng::new(77);
+    let (mut lines, mut hits) = (0usize, 0usize);
+    for _ in 0..40 {
+        let files: Vec<Vec<u8>> = (0..10)
+            .map(|_| gen_file(&mut rng))
+            .filter(|f| !f.contains(&b'\r'))
+            .collect();
+        if files.is_empty() {
+            continue;
+        }
+        for _ in 0..100 {
+            let (pat, icase) = pattern(&mut rng, &files);
+            let whole = LineMatcher::new(&pat, icase).unwrap();
+            let alone = regex::bytes::RegexBuilder::new(&pat)
+                .case_insensitive(icase)
+                .multi_line(true)
+                .crlf(true)
+                .build()
+                .unwrap();
+            for data in &files {
+                let expected: Vec<usize> = data
+                    .strip_suffix(b"\n")
+                    .unwrap_or(data)
+                    .split(|&b| b == b'\n')
+                    .enumerate()
+                    .filter(|(_, line)| !data.is_empty() && alone.is_match(line))
+                    .map(|(i, _)| i)
+                    .collect();
+                assert_eq!(
+                    lines_found(&whole, data),
+                    expected,
+                    "{pat:?} (case-insensitive: {icase}) in {:?}",
+                    String::from_utf8_lossy(data)
+                );
+                lines += data.split(|&b| b == b'\n').count();
+                hits += expected.len();
+            }
+        }
+    }
+    println!("{lines} lines, {hits} matched");
+    assert!(hits * 20 > lines && hits < lines, "vacuous: {hits}/{lines}");
 }
