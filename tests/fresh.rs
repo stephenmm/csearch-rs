@@ -9,7 +9,7 @@ use csearch::stamp::stamp_path;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 struct Scene {
     dir: tempfile::TempDir,
@@ -158,7 +158,10 @@ fn an_older_file_moved_into_place_is_a_change() {
     let s = scene(&[("a.txt", b"alpha\n")]);
     let old = s.dir.path().join("old.txt");
     fs::write(&old, "beta\n").unwrap();
-    set_mtime(&old, SystemTime::now() - Duration::from_secs(1_000_000));
+    set_mtime(
+        &old,
+        std::time::SystemTime::now() - Duration::from_secs(1_000_000),
+    );
     fs::rename(&old, s.root.join("a.txt")).unwrap();
     assert_eq!(s.finds("beta"), ["a.txt"]);
 }
