@@ -5,9 +5,9 @@
 //!
 //! It holds the fingerprint of the file listing the build started from (see
 //! [`crate::listing`]), when that listing was taken, the size of the index it
-//! describes, and the `HEAD` of every root that is inside a git repository.
-//! Only the last of those is specific to git, and it is used for nothing but
-//! the search-time note.
+//! describes, how many files the build could not read, and the `HEAD` of every
+//! root that is inside a git repository. Only the last of those is specific to
+//! git, and it is used for nothing but the search-time note.
 //!
 //! Everything here is best-effort and errs towards rebuilding: a stamp that
 //! is missing, unreadable or from another version means "unknown", which is
@@ -38,6 +38,9 @@ pub struct Stamp {
     /// The size of the index this was written for. A stamp found beside some
     /// other index -- one copied into place, say -- describes nothing.
     pub index_bytes: u64,
+    /// Files that were listed but could not be read, and so are missing from
+    /// the index although nothing about them may ever change.
+    pub unreadable: usize,
     /// `(HEAD, root)` for each root inside a git repository.
     pub heads: Vec<(String, String)>,
 }
@@ -66,6 +69,9 @@ fn render(stamp: &Stamp) -> String {
         since.subsec_nanos(),
         stamp.index_bytes
     );
+    if stamp.unreadable > 0 {
+        let _ = writeln!(text, "unreadable {}", stamp.unreadable);
+    }
     for (head, root) in &stamp.heads {
         // A hash has no space in it, so the root -- which may -- comes last.
         // Neither can contain a newline.
@@ -80,6 +86,7 @@ fn parse(text: &str) -> Option<Stamp> {
         return None;
     }
     let (mut fingerprint, mut taken_at, mut index_bytes) = (None, None, None);
+    let mut unreadable = 0;
     let mut heads = Vec::new();
     for line in lines {
         let (key, value) = line.split_once(' ')?;
@@ -95,6 +102,8 @@ fn parse(text: &str) -> Option<Stamp> {
                 taken_at = Some(UNIX_EPOCH.checked_add(since)?);
             }
             "index" => index_bytes = Some(value.parse().ok()?),
+            // Written only if there are any, and unknown before 0.6.
+            "unreadable" => unreadable = value.parse().ok()?,
             "head" => {
                 let (head, root) = value.split_once(' ')?;
                 heads.push((head.to_string(), root.to_string()));
@@ -106,6 +115,7 @@ fn parse(text: &str) -> Option<Stamp> {
         fingerprint: fingerprint?,
         taken_at: taken_at?,
         index_bytes: index_bytes?,
+        unreadable,
         heads,
     })
 }
@@ -120,19 +130,25 @@ fn store(index: &Path, stamp: &Stamp) {
     let _ = std::fs::write(stamp_path(index), render(stamp));
 }
 
+/// [`write_partial`] for a build that read every file.
+pub fn write(index: &Path, snap: &Snapshot, index_bytes: u64) {
+    write_partial(index, snap, index_bytes, 0);
+}
+
 /// Record that the index, `index_bytes` long, now holds exactly what `snap`
-/// listed.
+/// listed, apart from `unreadable` files that could not be read.
 ///
 /// `snap` must be the listing the build read its files from. Its time is the
 /// moment the listing *began*, so a file written while the build was running
 /// is newer than the stamp and will not match it.
-pub fn write(index: &Path, snap: &Snapshot, index_bytes: u64) {
+pub fn write_partial(index: &Path, snap: &Snapshot, index_bytes: u64, unreadable: usize) {
     store(
         index,
         &Stamp {
             fingerprint: snap.fingerprint,
             taken_at: snap.taken_at,
             index_bytes,
+            unreadable,
             heads: heads_of(&snap.roots),
         },
     );
@@ -171,6 +187,11 @@ pub fn compare(stamp: Option<&Stamp>, now: &Snapshot) -> Verdict {
     };
     if stamp.fingerprint != now.fingerprint {
         return Verdict::Stale("files were added, removed or modified");
+    }
+    // What kept a file from being read -- another program, a permission --
+    // can pass without a trace on the file itself.
+    if stamp.unreadable > 0 {
+        return Verdict::Stale("some files could not be read last time");
     }
     // Same paths, sizes and times. On a file system with whole-second
     // timestamps that is not proof: a file written just before the build
@@ -255,6 +276,7 @@ mod tests {
             fingerprint,
             taken_at: at(taken_secs, 500),
             index_bytes: 4096,
+            unreadable: 0,
             heads: Vec::new(),
         }
     }
@@ -265,6 +287,7 @@ mod tests {
             fingerprint: 0x0123_4567_89ab_cdef,
             taken_at: at(1_759_680_000, 123_456_789),
             index_bytes: 10_517_262,
+            unreadable: 3,
             heads: vec![
                 ("deadbeef".into(), r"C:\code\my project".into()),
                 ("cafe".into(), "/srv/a b/c".into()),
@@ -277,6 +300,21 @@ mod tests {
             ..stamp(0, 1)
         };
         assert_eq!(parse(&render(&low)), Some(low));
+        // With every file read, there is nothing to say about it: the stamp
+        // is the one earlier versions write.
+        assert!(!render(&stamp(42, 1_000)).contains("unreadable"));
+    }
+
+    #[test]
+    fn an_index_that_lacks_unreadable_files_is_never_current() {
+        let built = Stamp {
+            unreadable: 1,
+            ..stamp(42, 1_000)
+        };
+        assert!(matches!(
+            compare(Some(&built), &snap(42, None)),
+            Verdict::Stale(_)
+        ));
     }
 
     #[test]

@@ -71,6 +71,9 @@ pub struct Stats {
     pub files_seen: usize,
     pub files_indexed: usize,
     pub files_skipped: usize,
+    /// Those of the skipped files that could not be read, as opposed to not
+    /// being wanted for what is in them.
+    pub files_unreadable: usize,
     pub bytes_indexed: u64,
     pub distinct_trigrams: usize,
     pub posting_entries: u64,
@@ -288,6 +291,15 @@ pub fn build_index(roots: &[PathBuf], out: &Path, opts: &BuildOptions) -> Result
     build_from(&snap, out, opts)
 }
 
+/// What became of one listed file.
+enum Analyzed {
+    /// Its name, its trigrams and its length.
+    Text(String, Vec<u32>, u64),
+    /// Binary, or otherwise not indexed for what is in it.
+    Unwanted,
+    Unreadable,
+}
+
 /// Build a fresh index at `out` from the files `snap` lists.
 pub fn build_from(snap: &Snapshot, out: &Path, opts: &BuildOptions) -> Result<Stats> {
     let t0 = Instant::now();
@@ -319,7 +331,7 @@ pub fn build_from(snap: &Snapshot, out: &Path, opts: &BuildOptions) -> Result<St
         }
         let batch = &files[start..end];
 
-        let analyzed: Vec<Option<(String, Vec<u32>, u64)>> = batch
+        let analyzed: Vec<Analyzed> = batch
             .par_iter()
             .map(|file| {
                 let path = &file.path;
@@ -329,19 +341,19 @@ pub fn build_from(snap: &Snapshot, out: &Path, opts: &BuildOptions) -> Result<St
                         // Always reported: unlike a binary file, an unreadable
                         // one is rare and something the user can act on.
                         eprintln!("{CINDEX}: {}: {err}", path.display());
-                        return None;
+                        return Analyzed::Unreadable;
                     }
                 };
                 match trigram::analyze(&data) {
                     Ok(tris) => {
                         let name = crate::paths::strip_verbatim(&path.to_string_lossy());
-                        Some((name, tris, data.len() as u64))
+                        Analyzed::Text(name, tris, data.len() as u64)
                     }
                     Err(skip) => {
                         if opts.verbose {
                             eprintln!("{CINDEX}: {}: {skip}, skipping", path.display());
                         }
-                        None
+                        Analyzed::Unwanted
                     }
                 }
             })
@@ -350,7 +362,7 @@ pub fn build_from(snap: &Snapshot, out: &Path, opts: &BuildOptions) -> Result<St
         // Assign ids in order and append to posting lists.
         for item in analyzed {
             match item {
-                Some((name, tris, len)) => {
+                Analyzed::Text(name, tris, len) => {
                     let id = names.len() as u32;
                     names.push(name);
                     stats.bytes_indexed += len;
@@ -370,7 +382,11 @@ pub fn build_from(snap: &Snapshot, out: &Path, opts: &BuildOptions) -> Result<St
                         p.push(id);
                     }
                 }
-                None => stats.files_skipped += 1,
+                Analyzed::Unwanted => stats.files_skipped += 1,
+                Analyzed::Unreadable => {
+                    stats.files_skipped += 1;
+                    stats.files_unreadable += 1;
+                }
             }
         }
 

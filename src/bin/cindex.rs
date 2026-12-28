@@ -726,10 +726,19 @@ fn refresh(args: &Args, index_path: &Path, local: Option<&Path>, attended: Atten
         stats.posting_entries,
         stats.index_bytes
     );
+    // Which ones, and why, was said as it happened. What keeps a file from
+    // being read may pass without changing the file, so the stamp remembers.
+    if stats.files_unreadable > 0 {
+        eprintln!(
+            "{CINDEX}: {} file{} could not be read; the next refresh will try again",
+            stats.files_unreadable,
+            if stats.files_unreadable == 1 { "" } else { "s" }
+        );
+    }
 
     // Record what the index now holds: the listing the build started from,
     // not the tree as it is by the time the build has finished.
-    stamp::write(index_path, &snap, stats.index_bytes);
+    stamp::write_partial(index_path, &snap, stats.index_bytes, stats.files_unreadable);
 
     if local.is_some() {
         eprintln!("{CINDEX}: local index at {}", index_path.display());
