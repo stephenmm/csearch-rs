@@ -212,6 +212,15 @@ fn a_path_that_cannot_be_searched_is_an_error() {
 
 #[cfg(unix)]
 #[test]
+fn a_backslash_in_a_name_is_no_separator() {
+    // Used to be found as well, as `src/\other.txt`.
+    let s = scene(&[("src/a.txt", "foo\n"), (r"src\other.txt", "foo\n")]);
+    let out = s.search_from(&s.root, &["-l", "foo", "src"]);
+    assert_eq!(text(&out.stdout), "src/a.txt\n");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_path_through_a_symbolic_link_finds_the_real_files() {
     let s = scene(&[("src/a.c", "foo\n")]);
     let link = s.dir.path().join("link");

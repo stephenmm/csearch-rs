@@ -137,7 +137,7 @@ own empty server with `P4PORT=rsh:p4d -r ROOT -i`: no daemon, no port.
 
 ## Status
 
-Complete and verified. 186 tests (6 of them Unix-only); CI builds and tests
+Complete and verified. 188 tests (7 of them Unix-only); CI builds and tests
 on Linux, Windows and macOS, gating on rustfmt and clippy before the suite.
 
 **Correctness.** Per-file match counts are identical to the Go original on
