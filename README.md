@@ -112,7 +112,8 @@ cindex-rs --install-hooks       # build the index now, and refresh it on every g
 That builds the local index and installs `post-checkout`, `post-merge`,
 `post-commit` and `post-rewrite` hooks, so a checkout, pull, commit or rebase
 refreshes it — from the command line, a GUI or an IDE alike. Hooks already
-there that are not ours are left alone; `--uninstall-hooks` removes only ours.
+there that are not ours, or that you have changed, are left alone;
+`--uninstall-hooks` removes only ours.
 
 **Mercurial** has hooks too. In the repository's `.hg/hgrc` — or in `~/.hgrc`,
 to cover every repository that has an index:
@@ -188,7 +189,8 @@ is running and another is waiting, any more simply exit.
 
 If the index does not seem to be keeping up, `cindex-rs --hook --verbose` runs
 in the foreground and says what it decided and why. Between events — an edit
-you have not committed yet — run `cindex-rs` yourself. `csearch-rs` prints a
+you have not committed yet — search with `csearch-rs --fresh`, or run
+`cindex-rs` yourself. `csearch-rs` prints a
 one-line note when it searches an index whose `HEAD` has since moved, so a
 stale result is never silently trusted.
 
@@ -223,6 +225,9 @@ csearch-rs 'unsafe impl Send'             # plain search
 csearch-rs -n 'fn main'                   # with line numbers
 csearch-rs -l -f '\.rs$' 'TODO|FIXME'     # file names only, limited to .rs files
 csearch-rs -i -c deprecated               # case-insensitive, count per file
+csearch-rs -n 'fn main' src tests         # only below these paths, named as typed
+csearch-rs -C 2 -m 1 'fn main'            # two lines around the first hit in each file
+csearch-rs --fresh TODO                   # as the files are now, not as they were indexed
 csearch-rs --verbose 'foo.*bar'           # show the trigram query and timings
 ```
 
@@ -234,6 +239,9 @@ csearch-rs --verbose 'foo.*bar'           # show the trigram query and timings
 | `-i` | case-insensitive |
 | `-l` | print only the names of matching files |
 | `-n` | print line numbers |
+| `-A N`, `-B N`, `-C N` | also print N lines after, before, or on both sides of each hit (`--after-context`, `--before-context`, `--context`) |
+| `-m N` | stop after N matching lines in each file (`--max-count`) |
+| `--fresh` | search the files as they are now: see [below](#new-in-06) |
 | `--brute` | ignore the index and search every file |
 | `--verbose` | print the trigram query and timings to stderr |
 | `--indexpath FILE` | use a different index file |
@@ -241,7 +249,9 @@ csearch-rs --verbose 'foo.*bar'           # show the trigram query and timings
 
 Syntax is the [`regex` crate's](https://docs.rs/regex/latest/regex/#syntax) —
 Perl-like, but with no backtracking, so matching is linear-time and cannot blow
-up on a pathological pattern.
+up on a pathological pattern. A pattern is matched within one line at a time,
+as in grep: `\s` or `[^x]` stops at the end of the line, and a pattern that
+asks for a newline is an error.
 
 Which index is used, in order: `--indexpath`; then `$CSEARCH_RS_INDEX`; then
 the nearest `.csearch-rs-index` at or above the working directory (a project
@@ -250,10 +260,45 @@ index from `cindex-rs --local`); then `~/.csearch-rs-index`
 chosen. Exit status follows grep: **0** matched, **1** nothing matched, **2**
 an error.
 
+## New in 0.6
+
+- **A match stays within its line.** `^\s*def main` used to be reported at the
+  blank line above the one it is on, and `foo[^)]*` could swallow the next hit.
+  Now a line is printed if, and only if, the pattern matches in that line. A
+  pattern with a newline in it (`foo\n`) is an error instead of a search that
+  cannot be answered line by line.
+- **`csearch-rs --fresh`** finds text in files that changed after the index was
+  built. It lists the index's roots again, the way each is listed (walk, git or
+  Perforce), and searches the files the index picks plus every one that is new
+  or was modified since. The result is what `cindex-rs` and then the same
+  search would print, but nothing is rebuilt or written. It costs one listing;
+  if that fails, so does the search.
+- **`csearch-rs REGEXP PATH...`** searches only at or below the given paths,
+  and prints names the way `grep -r` does: `csearch-rs foo src` prints
+  `src/a.c:...`.
+- **`-A`, `-B`, `-C` and `-m`** print context lines and limit the hits per file,
+  with the output of GNU grep.
+- **Better queries.** An alternation of strings, such as `u(8|16)\(`, now
+  narrows the search instead of reading every file, and a long counted repeat
+  no longer takes seconds to plan.
+- **Searches with many candidates are faster** on machines with many cores:
+  files are handed out in batches that grow from 64 to 2,048 while there is
+  little to print.
+- **A file that could not be read is tried again.** `cindex-rs` says how many
+  there were, and `--if-changed` and `--hook` do not take the index to be up to
+  date until they have been read.
+- **`--install-hooks` and `--uninstall-hooks` touch only hooks that are exactly
+  what this tool writes.** One that you have added a line to, or that merely
+  mentions csearch-rs, is yours.
+
+The index format has not changed; there is nothing to rebuild.
+
 ## Good to know
 
-- **Results reflect the last `cindex-rs` run.** Files edited since then are
-  searched as they were indexed; deleted files are reported once on stderr.
+- **Results reflect the last `cindex-rs` run**, unless you search with
+  `--fresh`. Without it, a file edited since is found only if the index has a
+  reason to look at it, and a new one not at all; deleted files are reported
+  once on stderr.
 - **Not everything is indexed.** Skipped, as in the original: names beginning
   `.`, `#` or `~` or ending in `~`; files containing NUL; invalid UTF-8; lines
   over 2000 bytes; more than 20,000 distinct trigrams; larger than 1 GiB.
@@ -302,6 +347,7 @@ src/query.rs     boolean trigram Query (And/Or/All/None) + simplification
 src/regexp.rs    regexp -> Query analysis
 src/write.rs     parallel index builder + on-disk format
 src/read.rs      mmap reader, posting lists, query evaluation
+src/grep.rs      matching and output, a file at a time
 ```
 
 ## csearch-rs and ripgrep
@@ -390,9 +436,10 @@ is already sitting in the page cache.
   candidates, and runs at 0.35x. Character classes and bare quantifiers give the
   index nothing to prune with, so you pay for it and grep most of the tree
   anyway. This is a real query shape, not a straw man.
-- **You have just edited files.** csearch-rs answers from the last `cindex-rs` run;
-  ripgrep reads what is on disk now. That is a correctness difference rather
-  than a speed one, and it is the strongest reason to keep ripgrep to hand.
+- **You have just edited files** and no hook has run. csearch-rs answers from the
+  last `cindex-rs` run; ripgrep reads what is on disk now. That is a correctness
+  difference rather than a speed one. `csearch-rs --fresh` closes the gap, for
+  the price of listing the tree.
 - **The tree is small, or you will search it once.** Below a few hundred MB both
   finish fast enough that maintaining an index is not worth the trouble, and
   ripgrep needs no setup at all.
@@ -529,9 +576,14 @@ codes, deleted and unreadable files).
 `tests/superset.rs` is a randomised property test of the guarantee the whole
 design rests on: **every file a regexp matches must be among the candidates the
 index returns.** A false negative there would be invisible in normal use — the
-file simply never appears. 8,000 checks over random corpora and patterns have
+file simply never appears. 40,000 checks over random corpora and patterns have
 produced none. `CSEARCH_RS_PROP_ITERS=40 cargo test --test superset` runs it
-hard.
+hard. The same file checks that searching a file in one pass finds the lines
+that match when each is tried by itself.
+
+`tests/search.rs` covers what `csearch-rs` prints -- lines, paths, context,
+order -- and `tests/fresh.rs` that `--fresh` prints what a rebuild followed by
+the same search does, over a tree that keeps changing.
 
 `tests/hooks.rs` runs what the section on keeping the index fresh promises,
 for real: git's own hooks through a checkout, a commit and a `git clean`; the
