@@ -51,8 +51,15 @@ fn gen_file(rng: &mut Rng) -> Vec<u8> {
             if w > 0 {
                 out.push(b' ');
             }
-            for _ in 0..1 + rng.below(7) {
-                out.push(ALPHABET[rng.below(ALPHABET.len())]);
+            let word: Vec<u8> = (0..1 + rng.below(7))
+                .map(|_| ALPHABET[rng.below(ALPHABET.len())])
+                .collect();
+            // Now and then a long run of one short word, for the counted
+            // repeats to match.
+            if word.len() < 4 && rng.chance(10) {
+                out.extend(word.repeat(4 + rng.below(12)));
+            } else {
+                out.extend(word);
             }
         }
         if rng.chance(10) {
@@ -87,8 +94,15 @@ fn literal(rng: &mut Rng, files: &[Vec<u8>]) -> String {
 }
 
 fn atom(rng: &mut Rng, files: &[Vec<u8>], depth: u32) -> String {
-    let mut s = match rng.below(10) {
+    let mut s = match rng.below(11) {
         0..=4 => literal(rng, files),
+        // An alternation of plain strings, some of them very short.
+        10 => {
+            let branches: Vec<String> = (0..2 + rng.below(3))
+                .map(|_| literal(rng, files).chars().take(1 + rng.below(2)).collect())
+                .collect();
+            format!("({})", branches.join("|"))
+        }
         5 => match rng.below(3) {
             0 => {
                 let letters: String = (0..2 + rng.below(3))
@@ -104,7 +118,11 @@ fn atom(rng: &mut Rng, files: &[Vec<u8>], depth: u32) -> String {
         _ => literal(rng, files),
     };
     if rng.chance(30) {
-        s.push_str(["*", "+", "?", "{2}", "{1,3}"][rng.below(5)]);
+        // `{9,}` and up are analysed by a shortcut; `{0,12}` lets them match.
+        let repeats = [
+            "*", "+", "?", "{2}", "{1,3}", "{2,}", "{3,9}", "{9}", "{10,}", "{0,12}",
+        ];
+        s = format!("(?:{s}){}", repeats[rng.below(repeats.len())]);
     }
     s
 }

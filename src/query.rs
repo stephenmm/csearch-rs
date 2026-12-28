@@ -92,6 +92,16 @@ impl Query {
         self
     }
 
+    /// Add a sub-query to an `And` or `Or` node. An `And` that has it already
+    /// is left alone: every copy of a repeated expression asks for the same
+    /// things, and a query that listed them all would grow with the repeat
+    /// count -- in memory, in the time to build it, and in posting lists read.
+    fn add_sub(&mut self, sub: Query) {
+        if self.op != Op::And || !self.subs.contains(&sub) {
+            self.subs.push(sub);
+        }
+    }
+
     fn is_atom(&self) -> bool {
         self.trigrams.len() == 1 && self.subs.is_empty()
     }
@@ -145,7 +155,9 @@ fn and_or(q: Query, r: Query, op: Op) -> Query {
     let r_atom = r.is_atom();
     if q.op == op && (r.op == op || r_atom) {
         q.trigrams = merge_sorted(&q.trigrams, &r.trigrams);
-        q.subs.append(&mut r.subs);
+        for sub in r.subs {
+            q.add_sub(sub);
+        }
         return q;
     }
     if r.op == op && q_atom {
@@ -160,12 +172,16 @@ fn and_or(q: Query, r: Query, op: Op) -> Query {
 
     // If one matches the op, add the other to it.
     if q.op == op {
-        q.subs.push(r);
+        q.add_sub(r);
         return q;
     }
     if r.op == op {
-        r.subs.push(q);
+        r.add_sub(q);
         return r;
+    }
+    // The same requirement twice is one requirement.
+    if q == r {
+        return q;
     }
 
     // Creating an AND of ORs or an OR of ANDs: factor out common trigrams.
@@ -199,11 +215,14 @@ fn and_or(q: Query, r: Query, op: Op) -> Query {
         r.trigrams = rt;
         let inner = and_or(q, r, op);
         let outer = if op == Op::And { Op::Or } else { Op::And };
-        return Query {
+        let common = Query {
             op: outer,
             trigrams: common,
-            subs: vec![inner],
+            subs: Vec::new(),
         };
+        // Joined rather than nested as it stands: nothing may be left of
+        // `inner` but "every file" or "no file".
+        return and_or(common, inner, outer);
     }
 
     Query {

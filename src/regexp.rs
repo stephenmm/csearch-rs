@@ -23,6 +23,11 @@ use regex_syntax::hir::{Class, Hir, HirKind};
 
 const MAX_SET: usize = 20;
 
+/// How many copies of a counted repeat are analysed one after another. A
+/// trigram spans three characters at most, so what `x{8}` requires is all
+/// that `x{10000}` can: more copies ask for the same trigrams again.
+const MAX_COPIES: u32 = 8;
+
 /// A set of byte strings. Prefix sets are kept in lexical order, suffix sets
 /// in reverse-lexical order (so redundant entries are adjacent).
 type StrSet = Vec<Vec<u8>>;
@@ -88,10 +93,11 @@ struct Info {
     m: Query,
 }
 
+/// Matches nothing: exactly the strings of an empty set.
 fn no_match() -> Info {
     Info {
         can_empty: false,
-        exact: None,
+        exact: Some(vec![]),
         prefix: vec![],
         suffix: vec![],
         m: Query::none(),
@@ -224,13 +230,13 @@ impl Info {
     }
 }
 
-fn concat(x: Info, y: Info) -> Info {
+fn concat(mut x: Info, mut y: Info) -> Info {
     let mut xy = Info {
         can_empty: x.can_empty && y.can_empty,
         exact: None,
         prefix: vec![],
         suffix: vec![],
-        m: x.m.clone().and(y.m.clone()),
+        m: std::mem::take(&mut x.m).and(std::mem::take(&mut y.m)),
     };
     match (&x.exact, &y.exact) {
         (Some(xe), Some(ye)) => xy.exact = Some(cross(xe, ye, false)),
@@ -302,7 +308,25 @@ fn alternate(mut x: Info, mut y: Info) -> Info {
     xy
 }
 
-/// x+ : at least one x, so prefixes/suffixes stay; exactness is lost.
+/// `x{n}`, for `n` of at least one.
+///
+/// Up to [`MAX_COPIES`] that is `x` so many times over. A longer repeat begins
+/// with `x{8}` and ends with `x{8}`, and what lies between is left open. The
+/// two may overlap in a repeat of nine, so nothing is said about its length.
+fn power(x: &Info, n: u32) -> Info {
+    let mut copies = x.clone();
+    for _ in 1..n.min(MAX_COPIES) {
+        copies = concat(copies, x.clone());
+    }
+    if n > MAX_COPIES {
+        plus(copies)
+    } else {
+        copies
+    }
+}
+
+/// Strings that begin with an x and end with an x -- `x+`, or any repeat that
+/// starts from x: prefixes and suffixes stay, exactness is lost.
 fn plus(mut x: Info) -> Info {
     if let Some(e) = x.exact.take() {
         x.prefix = e.clone();
@@ -373,24 +397,12 @@ fn analyze(hir: &Hir) -> Info {
                 }
                 return any_match();
             }
-            let x = analyze(&rep.sub);
-            let power = |k: u32| -> Info {
-                let mut r = x.clone();
-                for _ in 1..k {
-                    r = concat(r, x.clone());
-                }
-                r
-            };
-            match max {
-                Some(m) if m == min => power(min),
-                None => {
-                    if min == 1 {
-                        plus(x.clone())
-                    } else {
-                        concat(power(min - 1), plus(x.clone()))
-                    }
-                }
-                Some(_) => concat(power(min), any_match()),
+            let least = power(&analyze(&rep.sub), min);
+            if max == Some(min) {
+                least
+            } else {
+                // More copies than `min` still begin and end with that many.
+                plus(least)
             }
         }
         HirKind::Concat(subs) => {
@@ -401,6 +413,8 @@ fn analyze(hir: &Hir) -> Info {
             info
         }
         HirKind::Alternation(subs) => {
+            // Starting from the empty set, not from "anything", is what lets
+            // an alternation of plain strings stay an exact set of strings.
             let mut info = no_match();
             for s in subs {
                 info = alternate(info, analyze(s));
@@ -450,7 +464,7 @@ mod tests {
         assert_eq!(q("Abcdef"), "Abc bcd cde def");
         assert_eq!(q("(abc)(def)"), "abc bcd cde def");
         assert_eq!(q("abc.*(def|ghi)"), "abc (def|ghi)");
-        assert_eq!(q("abc(def|ghi)"), "abc (bcd cde)|(bcg cgh) (def|ghi)");
+        assert_eq!(q("abc(def|ghi)"), "abc (bcd cde def)|(bcg cgh ghi)");
         assert_eq!(q("a+hello"), "ahe ell hel llo");
         assert_eq!(q("a*hello"), "ell hel llo");
         assert_eq!(q("def|abc"), "(abc|def)");
@@ -472,10 +486,55 @@ mod tests {
         assert_eq!(q("[a-z]+"), "+");
         assert_eq!(q("abc\\z"), "abc");
         assert_eq!(q("abc?def"), "def (abc bcd cde)|(abd bde)");
-        assert_eq!(q("(foo|bar)baz"), "baz (oba oob)|(arb rba) (bar|foo)");
-        assert_eq!(q("x(abc|abd)y"), "xab (abc|abd) (bcy|bdy)");
+        assert_eq!(q("(foo|bar)baz"), "baz (arb bar rba)|(foo oba oob)");
+        assert_eq!(q("x(abc|abd)y"), "xab (abc bcy)|(abd bdy)");
         assert_eq!(q("\\bfoobar\\b"), "bar foo oba oob");
         assert_eq!(q("fo+bar"), "bar oba");
+    }
+
+    #[test]
+    fn an_alternation_keeps_its_branches_whole() {
+        // These used to come out as `+`: every branch was reduced to what it
+        // begins and ends with, and two letters make no trigram.
+        assert_eq!(q(r"u(8|16)\("), "(u8()|(16( u16)");
+        assert_eq!(q("x(y|zw)z"), "(xyz)|(xzw zwz)");
+        assert_eq!(
+            q("(ab|cd)(ef|gh)"),
+            "(abe bef)|(abg bgh)|(cde def)|(cdg dgh)"
+        );
+        // A branch that matches nothing adds nothing.
+        assert_eq!(q(r"x(y|[^\s\S])z"), "xyz");
+        // One that is not a plain string still leaves the others something.
+        assert_eq!(q("abc(d|e.*f)gh"), "abc (bcd|bce) (dgh|fgh)");
+    }
+
+    #[test]
+    fn a_repeat_asks_for_what_joins_its_copies() {
+        assert_eq!(q("(abc){1,3}def"), "abc bcd cde def");
+        assert_eq!(q("(abc){2,}def"), "abc bca bcd cab cde def");
+        assert_eq!(q("a{3,}b"), "aaa aab");
+        // The same for a long one as for a short one.
+        assert_eq!(q("x(abc){9}y"), q("x(abc){4}y"));
+        assert_eq!(q("x(abc){9000}y"), q("x(abc){4}y"));
+        assert_eq!(q("xa{9000}y"), "aaa aay xaa");
+        assert_eq!(q("x(ab|cd){9000}y"), q("x(ab|cd){9}y"));
+    }
+
+    #[test]
+    fn long_repeats_are_planned_at_once() {
+        // The first of these took 20 seconds and more, in a release build.
+        let start = std::time::Instant::now();
+        for p in [
+            "(abc){10000}",
+            "((abc){100}){100}",
+            "((((abc){10}){10}){10}){10}",
+            "(abc|de|f.*g){10000}",
+            "([ab]{50}x?){500,}",
+        ] {
+            let query = regexp_query(p, true).unwrap().to_string();
+            assert!(query.len() < 100_000, "{p}: {} bytes", query.len());
+        }
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 
     #[test]
